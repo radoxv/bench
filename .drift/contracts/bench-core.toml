@@ -1,0 +1,143 @@
+drift = "0.3"
+id = "bench-core"
+intent = "Verify root module bench: portable DCE barriers preserving exact 64-bit/IEEE bits, Environment fingerprinting and compatibility policies, FunctionalUnit and Sample unit/missing!=0 semantics, deterministic ManualClock harness execution with warmup/calibration/overhead/timer/teardown/budget invariants, and unified policy-gated regression comparison."
+
+[use]
+profile = "bench-api@1"
+
+[scope]
+surface = "bench"
+writes = ["state", "out"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["*.v", "bench_blackbox.h"]
+
+[cases.blackbox-value-and-ieee-bit-identity]
+at = ["unit"]
+writes = []
+when.operation = "blackbox_identity"
+when.text_arg = "fedcba9876543211"
+then.ok = true
+then.error_code = ""
+then.text_output = "fedcba9876543211"
+then.hex_output = "8000000000000000"
+
+[cases.run-manual-clock-linear-scaling-and-warmup]
+at = ["unit"]
+writes = ["state"]
+when.operation = "run_linear_scaling"
+when.int_input = 4
+when.int_arg = 10
+when.int_limit = 250
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.int_secondary = 6
+then.float_output = 250.0
+then.float_secondary = 4000000.0
+
+[cases.run-target-sample-ns-calibration]
+at = ["unit"]
+writes = ["state"]
+when.operation = "run_target_sample_calibration"
+when.int_input = 1000
+when.int_arg = 200
+when.int_limit = 32
+then.ok = true
+then.error_code = ""
+then.int_output = 8
+then.float_output = 200.0
+
+[cases.run-overhead-subtract-clamped]
+at = ["unit"]
+writes = ["state"]
+when.operation = "run_overhead_subtract"
+when.int_input = 50
+when.int_arg = 200
+then.ok = true
+then.error_code = ""
+then.int_output = 50
+then.int_secondary = 150
+then.bool_output = true
+
+[cases.run-zero-clock-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "run_zero_clock_rejected"
+then.ok = false
+then.error_code = "50001"
+then.category = "invalid_input"
+
+[cases.run-timer-misuse-propagates]
+at = ["unit"]
+writes = ["state"]
+when.operation = "run_double_stop_timer"
+then.ok = false
+then.error_code = "50017"
+then.category = "invalid_input"
+
+[cases.run-teardown-executes-on-workload-failure]
+at = ["unit"]
+writes = ["state"]
+when.operation = "run_teardown_on_error"
+then.ok = false
+then.error_code = "50007"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.run-budget-exceeded-fails-closed]
+at = ["unit"]
+writes = ["state"]
+when.operation = "run_budget_exceeded"
+when.int_input = 500
+when.int_arg = 1000
+then.ok = false
+then.error_code = "50013"
+then.category = "limit_exceeded"
+
+[cases.sample-missing-bytes-never-zero]
+at = ["unit"]
+writes = []
+when.operation = "sample_missing_bytes"
+then.ok = false
+then.error_code = "50012"
+then.category = "unavailable"
+
+[cases.compare-detects-improvement-with-matching-quality]
+at = ["unit"]
+writes = ["state"]
+when.operation = "compare_improved"
+when.int_input = 200
+when.int_arg = 120
+then.ok = true
+then.error_code = ""
+then.status = "improved"
+then.float_output = -0.4
+
+[cases.compare-quality-digest-mismatch-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "compare_quality_mismatch_fail"
+when.int_input = 1111
+when.int_arg = 2222
+then.ok = false
+then.error_code = "50011"
+then.category = "conflict"
+
+[cases.compare-env-mismatch-marks-inconclusive-under-policy]
+at = ["unit"]
+writes = []
+when.operation = "compare_env_mismatch_inconclusive"
+then.ok = true
+then.error_code = ""
+then.status = "inconclusive"
+then.reason = "environment_mismatch"
+then.bool_output = false
+
+[approval]
+behavior_ref = "dr2b:41e016d2e9ad"
+assurance_ref = "dr2a:15ecdc309caa"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:54:55Z

@@ -1,0 +1,292 @@
+module analysis
+
+import check
+import check.numerics
+import math
+
+fn approx_tol(abs_tol f64, rel_tol f64) numerics.Tolerance {
+	return numerics.tol_abs_or_rel(abs_tol, rel_tol, .max_abs) or { panic(err.msg()) }
+}
+
+fn check_close(a f64, b f64, abs_tol f64, rel_tol f64) bool {
+	res := numerics.compare(a, b, approx_tol(abs_tol, rel_tol), numerics.reject_non_finite_mode()) or {
+		return false
+	}
+	return res.passed
+}
+
+fn test_law_order_statistic_monotonicity_and_bounds() {
+	seed := check.new_seed(101, 202, .xoshiro256ss_v1) or { panic(err.msg()) }
+	mut rng := seed.rng() or { panic(err.msg()) }
+
+	for trial := 0; trial < 25; trial++ {
+		n := 1 + int(rng.next_u64_bounded(40) or { panic(err.msg()) })
+		mut data := []f64{len: n, cap: n}
+		for i := 0; i < n; i++ {
+			data[i] = rng.uniform_f64(-50.0, 500.0) or { panic(err.msg()) }
+		}
+		methods := [QuantileMethod.nearest_rank, QuantileMethod.linear_r7]!
+		for m_idx := 0; m_idx < methods.len; m_idx++ {
+			method := methods[m_idx]
+			s := summarize(data, SummaryConfig{
+				quantile_method: method
+				outlier_policy:  .tukey_iqr
+				trim_fraction:   0.1
+			}) or { panic(err.msg()) }
+			assert s.min <= s.p05
+			assert s.p05 <= s.p25
+			assert s.p25 <= s.p50
+			assert s.p50 <= s.p75
+			assert s.p75 <= s.p90
+			assert s.p90 <= s.p95
+			assert s.p95 <= s.p99
+			assert s.p99 <= s.p999
+			assert s.p999 <= s.max
+		}
+		unsafe { data.free() }
+	}
+}
+
+fn test_law_permutation_invariance_and_affine_equivariance() {
+	seed := check.new_seed(303, 404, .xoshiro256ss_v1) or { panic(err.msg()) }
+	mut rng := seed.rng() or { panic(err.msg()) }
+
+	base := [12.5, 4.0, 9.25, 100.0, 15.0, 12.5, 7.75, 22.0, 18.5, 6.0]
+	defer {
+		unsafe { base.free() }
+	}
+	mut perm := []f64{len: base.len, cap: base.len}
+	defer {
+		unsafe { perm.free() }
+	}
+	for i := 0; i < base.len; i++ {
+		perm[i] = base[i]
+	}
+	// Fisher-Yates shuffle
+	for i := perm.len - 1; i > 0; i-- {
+		j := int(rng.next_u64_bounded(u64(i + 1)) or { panic(err.msg()) })
+		tmp := perm[i]
+		perm[i] = perm[j]
+		perm[j] = tmp
+	}
+
+	cfg := SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .modified_z_mad
+		trim_fraction:   0.1
+	}
+	s1 := summarize(base, cfg) or { panic(err.msg()) }
+	s2 := summarize(perm, cfg) or { panic(err.msg()) }
+	assert s1.min == s2.min && s1.max == s2.max
+	assert s1.p25 == s2.p25 && s1.p50 == s2.p50 && s1.p75 == s2.p75
+	assert s1.iqr == s2.iqr && s1.mad == s2.mad
+	assert s1.total_outliers == s2.total_outliers
+	assert check_close(s1.mean, s2.mean, 1e-12, 1e-12)
+	assert check_close(s1.variance, s2.variance, 1e-11, 1e-11)
+
+	// Affine equivariance: y = 2.5 * x + 10.0
+	a := 2.5
+	b := 10.0
+	mut aff := []f64{len: base.len, cap: base.len}
+	defer {
+		unsafe { aff.free() }
+	}
+	for i := 0; i < base.len; i++ {
+		aff[i] = a * base[i] + b
+	}
+	s_aff := summarize(aff, cfg) or { panic(err.msg()) }
+	assert check_close(s_aff.mean, a * s1.mean + b, 1e-11, 1e-11)
+	assert check_close(s_aff.p50, a * s1.p50 + b, 1e-11, 1e-11)
+	assert check_close(s_aff.std_dev, a * s1.std_dev, 1e-11, 1e-11)
+	assert check_close(s_aff.iqr, a * s1.iqr, 1e-11, 1e-11)
+	assert check_close(s_aff.mad, a * s1.mad, 1e-11, 1e-11)
+}
+
+fn test_law_student_t_closed_forms_and_tabulated() {
+	// df = 1 (Cauchy): 0.5 + atan(t)/pi
+	// df = 2: 0.5 + t / (2 * sqrt(2 + t^2))
+	t_vals := [-5.0, -1.5, -0.25, 0.0, 0.25, 1.5, 5.0]!
+	for ti := 0; ti < t_vals.len; ti++ {
+		t := t_vals[ti]
+		c1 := student_t_cdf(t, 1.0) or { panic(err.msg()) }
+		oracle1 := 0.5 + math.atan(t) / math.pi
+		assert check_close(c1, oracle1, 1e-12, 1e-12)
+
+		c2 := student_t_cdf(t, 2.0) or { panic(err.msg()) }
+		oracle2 := 0.5 + t / (2.0 * math.sqrt(2.0 + t * t))
+		assert check_close(c2, oracle2, 1e-12, 1e-12)
+	}
+
+	// Symmetry & inverse round-trip across df = 5, 10, 30, 1000
+	dfs := [5.0, 10.0, 30.0, 1000.0]!
+	probs := [0.025, 0.9, 0.975, 0.995]!
+	for di := 0; di < dfs.len; di++ {
+		df := dfs[di]
+		c_pos := student_t_cdf(1.75, df) or { panic(err.msg()) }
+		c_neg := student_t_cdf(-1.75, df) or { panic(err.msg()) }
+		assert check_close(c_pos + c_neg, 1.0, 1e-13, 1e-13)
+
+		for pi := 0; pi < probs.len; pi++ {
+			p := probs[pi]
+			crit := student_t_critical(p, df) or { panic(err.msg()) }
+			round_trip := student_t_cdf(crit, df) or { panic(err.msg()) }
+			assert check_close(round_trip, p, 1e-10, 1e-10)
+		}
+	}
+
+	// Tabulated two-sided 95% critical values (p = 0.975)
+	assert check_close(student_t_critical(0.975, 5.0) or { panic(err.msg()) }, 2.5705818366,
+		1e-7, 1e-7)
+	assert check_close(student_t_critical(0.975, 10.0) or { panic(err.msg()) }, 2.2281388519,
+		1e-7, 1e-7)
+	assert check_close(student_t_critical(0.975, 30.0) or { panic(err.msg()) }, 2.0422724563,
+		1e-7, 1e-7)
+	assert check_close(student_t_critical(0.975, 1000.0) or { panic(err.msg()) }, 1.9623390808,
+		1e-7, 1e-7)
+}
+
+fn test_law_welch_symmetry_and_null() {
+	a := [10.0, 12.0, 11.5, 13.0, 9.5]
+	b := [14.0, 15.0, 13.5, 16.0, 14.5, 15.5]
+	defer {
+		unsafe { a.free() }
+		unsafe { b.free() }
+	}
+	w_ab := welch_t_test(a, b) or { panic(err.msg()) }
+	w_ba := welch_t_test(b, a) or { panic(err.msg()) }
+	assert check_close(w_ab.t_stat, -w_ba.t_stat, 1e-12, 1e-12)
+	assert check_close(w_ab.df, w_ba.df, 1e-12, 1e-12)
+	assert check_close(w_ab.p_value, w_ba.p_value, 1e-12, 1e-12)
+
+	w_same := welch_t_test(a, a) or { panic(err.msg()) }
+	assert w_same.t_stat == 0.0 && w_same.p_value == 1.0
+}
+
+fn brute_force_mann_whitney_u(base []f64, cand []f64) (f64, f64) {
+	mut u := 0.0
+	for c in cand {
+		for b in base {
+			if c > b {
+				u += 1.0
+			} else if c == b {
+				u += 0.5
+			}
+		}
+	}
+	delta := 2.0 * u / (f64(base.len) * f64(cand.len)) - 1.0
+	return u, delta
+}
+
+fn test_law_mann_whitney_brute_force_oracle() {
+	seed := check.new_seed(777, 888, .pcg32_v1) or { panic(err.msg()) }
+	mut rng := seed.rng() or { panic(err.msg()) }
+
+	for trial := 0; trial < 25; trial++ {
+		n1 := 2 + int(rng.next_u64_bounded(18) or { panic(err.msg()) })
+		n2 := 2 + int(rng.next_u64_bounded(18) or { panic(err.msg()) })
+		mut base := []f64{len: n1, cap: n1}
+		mut cand := []f64{len: n2, cap: n2}
+		// Small integer domain forces ties on half the trials.
+		domain := if trial % 2 == 0 { u64(5) } else { u64(1000) }
+		for i := 0; i < n1; i++ {
+			base[i] = f64(rng.next_u64_bounded(domain) or { panic(err.msg()) })
+		}
+		for j := 0; j < n2; j++ {
+			cand[j] = f64(rng.next_u64_bounded(domain) or { panic(err.msg()) })
+		}
+
+		res := mann_whitney_u(base, cand) or { panic(err.msg()) }
+		u_oracle, d_oracle := brute_force_mann_whitney_u(base, cand)
+		assert check_close(res.u_stat, u_oracle, 1e-12, 1e-12)
+		assert check_close(res.cliffs_delta, d_oracle, 1e-12, 1e-12)
+
+		swapped := mann_whitney_u(cand, base) or { panic(err.msg()) }
+		assert check_close(swapped.u_stat, f64(n1 * n2) - res.u_stat, 1e-12, 1e-12)
+		assert check_close(swapped.cliffs_delta, -res.cliffs_delta, 1e-12, 1e-12)
+		assert check_close(swapped.p_value, res.p_value, 1e-12, 1e-12)
+
+		unsafe { base.free() }
+		unsafe { cand.free() }
+	}
+}
+
+fn test_law_bootstrap_reproducibility_with_replacement_and_direction_flip() {
+	seed := check.new_seed(555, 666, .xoshiro256ss_v1) or { panic(err.msg()) }
+	data := [10.0, 12.0, 15.0, 20.0, 25.0, 30.0]
+	base := [100.0, 102.0, 98.0, 101.0, 99.0]
+	cand := [80.0, 82.0, 78.0, 81.0, 79.0]
+	defer {
+		unsafe { data.free() }
+		unsafe { base.free() }
+		unsafe { cand.free() }
+	}
+
+	// With-replacement mean & median CI must have strictly positive width on non-constant samples.
+	ci_mean1 := confidence_interval(data, 0.95, .mean, .bootstrap_percentile, seed, 300) or {
+		panic(err.msg())
+	}
+	ci_mean2 := confidence_interval(data, 0.95, .mean, .bootstrap_percentile, seed, 300) or {
+		panic(err.msg())
+	}
+	assert ci_mean1.lower == ci_mean2.lower && ci_mean1.upper == ci_mean2.upper
+	assert ci_mean1.lower < ci_mean1.upper
+
+	ci_med := confidence_interval(data, 0.95, .median, .bootstrap_percentile, seed, 300) or {
+		panic(err.msg())
+	}
+	assert ci_med.lower <= ci_med.upper && ci_med.lower < ci_med.upper
+
+	// Student-t CI bracket & symmetry invariant
+	ci_t := confidence_interval(data, 0.95, .mean, .student_t, check.Seed{}, 0) or {
+		panic(err.msg())
+	}
+	assert ci_t.lower <= ci_t.estimate && ci_t.estimate <= ci_t.upper
+	assert check_close(0.5 * (ci_t.lower + ci_t.upper), ci_t.estimate, 1e-12, 1e-12)
+
+	// Direction-flip antisymmetry
+	cfg_lo := CompareConfig{
+		direction:           .lower_is_better
+		estimator:           .mean
+		decision_rule:       .bootstrap_ci_and_threshold
+		quantile_method:     .linear_r7
+		outlier_policy:      .tukey_iqr
+		alpha:               0.05
+		min_effect_ratio:    0.05
+		min_samples:         5
+		bootstrap_seed:      seed
+		bootstrap_resamples: 200
+	}
+	cfg_hi := CompareConfig{
+		...cfg_lo
+		direction: .higher_is_better
+	}
+	c_lo := compare_samples(base, cand, cfg_lo) or { panic(err.msg()) }
+	c_hi := compare_samples(base, cand, cfg_hi) or { panic(err.msg()) }
+	assert c_lo.verdict == .improved && c_hi.verdict == .regressed
+	assert check_close(c_lo.speedup * c_hi.speedup, 1.0, 1e-12, 1e-12)
+}
+
+fn test_law_welch_scale_invariance_and_student_t_tails() {
+	base := [1.0, 2.0]
+	cand := [2.0, 3.0]
+	base_s := [1e-200, 2e-200]
+	cand_s := [2e-200, 3e-200]
+	defer {
+		unsafe { base.free() }
+		unsafe { cand.free() }
+		unsafe { base_s.free() }
+		unsafe { cand_s.free() }
+	}
+	w0 := welch_t_test(base, cand) or { panic(err.msg()) }
+	ws := welch_t_test(base_s, cand_s) or { panic(err.msg()) }
+	assert check_close(ws.t_stat, w0.t_stat, 1e-12, 1e-12)
+	assert check_close(ws.df, w0.df, 1e-12, 1e-12)
+	assert check_close(ws.p_value, w0.p_value, 1e-12, 1e-12)
+
+	p_ext := student_t_two_sided_p(1e151, 0.001) or { panic(err.msg()) }
+	assert p_ext > 0.70 && p_ext < 0.71
+
+	crit_cauchy := student_t_critical(1e-20, 1.0) or { panic(err.msg()) }
+	oracle_cauchy := -1.0 / math.tan(math.pi * 1e-20)
+	assert check_close(crit_cauchy, oracle_cauchy, 1e-9, 1e-9)
+}

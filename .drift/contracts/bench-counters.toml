@@ -1,0 +1,151 @@
+drift = "0.3"
+id = "bench-counters"
+intent = "Verify bench.counters: width-aware 32-bit and 64-bit counter wraparound and reject_backward monotonicity, integer-time kernel multiplexing scaling and unscheduled (0,0)/(>0,0) unavailability, OpenPolicy require_all rollback and explicit unsupported honesty, closed/mismatched snapshot rejection, error-atomic AllocTracker epoch conservation, and separate BudgetGauge live deltas."
+
+[use]
+profile = "bench-api@1"
+
+[scope]
+surface = "bench.counters"
+writes = ["state"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["counters/**"]
+
+[cases.diff-counter-width-32bit-single-wrap]
+at = ["unit"]
+writes = []
+when.operation = "diff_width_wrap32"
+when.int_input = 4294967290
+when.int_arg = 14
+when.int_limit = 32
+then.ok = true
+then.error_code = ""
+then.hex_output = "0000000000000014"
+then.bool_output = true
+
+[cases.diff-counter-width-64bit-single-wrap]
+at = ["unit"]
+writes = []
+when.operation = "diff_width_wrap64"
+when.text_arg = "fffffffffffffffb"
+when.int_arg = 5
+then.ok = true
+then.error_code = ""
+then.hex_output = "000000000000000a"
+then.bool_output = true
+
+[cases.diff-counter-reject-backward-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "diff_width_backward"
+when.int_input = 500
+when.int_arg = 499
+when.int_limit = 64
+then.ok = false
+then.error_code = "50110"
+then.category = "invalid_input"
+
+[cases.diff-multiplexed-scales-and-tracks-coverage]
+at = ["unit"]
+writes = ["state"]
+when.operation = "diff_multiplexed"
+when.int_input = 1000
+when.int_arg = 10000
+when.int_limit = 2500
+then.ok = true
+then.error_code = ""
+then.status = "multiplexed"
+then.int_output = 1000
+then.float_output = 4000.0
+then.float_secondary = 0.25
+
+[cases.diff-zero-running-time-marks-unavailable-not-zero]
+at = ["unit"]
+writes = ["state"]
+when.operation = "diff_zero_running"
+when.int_input = 5000
+then.ok = true
+then.error_code = ""
+then.status = "unavailable"
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.diff-zero-enabled-and-running-marks-unavailable]
+at = ["unit"]
+writes = ["state"]
+when.operation = "diff_zero_both"
+then.ok = true
+then.error_code = ""
+then.status = "unavailable"
+then.bool_output = false
+then.bool_secondary = false
+
+[cases.open-require-all-rolls-back-on-permission-denied]
+at = ["unit"]
+writes = ["state"]
+when.operation = "open_require_all_rollback"
+then.ok = false
+then.error_code = "50108"
+then.category = "unavailable"
+then.int_output = 1
+
+[cases.open-best-effort-preserves-unsupported-honestly]
+at = ["unit"]
+writes = ["state"]
+when.operation = "open_best_effort_unsupported"
+then.ok = true
+then.error_code = ""
+then.status = "unsupported"
+then.bool_output = false
+then.int_output = 1
+
+[cases.closed-counter-set-read-fails-closed]
+at = ["unit"]
+writes = ["state"]
+when.operation = "read_closed_set"
+then.ok = false
+then.error_code = "50103"
+then.category = "closed"
+
+[cases.diff-mismatched-set-ids-rejected]
+at = ["unit"]
+writes = ["state"]
+when.operation = "diff_set_mismatch"
+then.ok = false
+then.error_code = "50111"
+then.category = "conflict"
+
+[cases.alloc-tracker-underflow-atomic-and-reset-rotates-epoch]
+at = ["unit"]
+writes = ["state"]
+when.operation = "alloc_underflow_atomic"
+when.int_input = 256
+when.int_arg = 100
+when.int_limit = 300
+then.ok = false
+then.error_code = "50110"
+then.category = "invalid_input"
+then.int_output = 156
+then.int_secondary = 256
+
+[cases.budget-gauge-live-delta-without-fabricating-allocs]
+at = ["unit"]
+writes = ["state"]
+when.operation = "budget_gauge_delta"
+when.int_input = 1024
+when.int_arg = 400
+when.int_limit = 150
+then.ok = true
+then.error_code = ""
+then.int_output = 250
+then.int_secondary = -150
+then.bool_output = true
+
+[approval]
+behavior_ref = "dr2b:e77c0e9e9c80"
+assurance_ref = "dr2a:c7878d18d018"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:54:55Z

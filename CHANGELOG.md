@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to `radoxv/bench` are documented in this file.
+
+## [Unreleased]
+
+- Initial `0.1.0` Phase-04 release candidate (`bench`, `bench.counters`,
+  `bench.analysis`, `bench.baseline`).
+
+## 0.1.0
+
+- **Root `bench`:** portable C compiler DCE barriers (`black_box_u64`,
+  `black_box_i64`, `black_box_f64`, `black_box_ptr`, `black_box_bytes`,
+  `clobber_memory`), `Environment` machine/toolchain fingerprinting via
+  `kernels.cpu` and `base.realtime.MemoryMode`, `FunctionalUnit` via
+  `kernels.units`, `QualityObservation` / equivalent-quality gating via
+  `check.numerics`, explicit-policy `Case` / `Bencher` / `RunConfig` /
+  `Sample` / `RunReport` harness (`bench.run`), and policy-driven
+  `bench.compare`.
+- **`bench.counters`:** optional hardware/OS performance counter reader
+  (`CounterSet` backed by Linux `perf_event_open(2)` with explicit
+  `CounterAvailability`, kernel multiplexing scaling, and deterministic custom
+  provider support), width-aware counter wraparound arithmetic, and opt-in
+  allocation accounting (`AllocTracker` and `base.resources.Budget` snapshots).
+- **`bench.analysis`:** deterministic `DistributionSummary` combining
+  `kernels.stats.Moments` with exact sorted quantiles (`nearest_rank` and
+  `linear_r7`), IQR/MAD/Tukey outlier classification, exact Student-t and
+  `check.Seed`-seeded bootstrap `ConfidenceInterval`, Welch's t-test,
+  Mann-Whitney U with tie correction, Cliff's delta, and `compare_samples`.
+- **`bench.baseline`:** versioned CRC32C-framed (`RBNCH001`) `Baseline`
+  snapshot encoding/decoding via `kernels.bits`, file persistence (`save_file`,
+  `load_file`), `compare_against_baseline`, and zero-leak canonical JSON/text
+  formatters.
+- **Verification & Governance:** acyclic Phase-04 import audit, documentation
+  and Quick Start snippet check, external `VMODULES` consumer probe, Linux
+  `-gc none` ASan/LSan/UBSan checks, `vlint` schema v2 policy, and 4 DRIFT
+  behavioural contracts (40 cases) with vendored bridge provenance.

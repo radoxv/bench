@@ -1,0 +1,1471 @@
+module baseline
+
+import base.clock
+import base.errors
+import base.realtime
+import bench
+import bench.analysis
+import kernels.bits
+import kernels.cpu
+import kernels.units
+import math
+import memory
+
+#include "@DIR/baseline_io.h"
+
+fn C.bench_baseline_mkdir_single(path &char) i32
+fn C.bench_baseline_write_atomic(path &char, tmp_path &char, data &u8, len u64) i32
+fn C.bench_baseline_read_file(path &char, dst &u8, cap u64, out_len &u64) i32
+fn C.bench_baseline_remove_file(path &char) i32
+fn C.bench_baseline_fmt_f64(v f64, buf &char, cap u32) i32
+
+const bench_io_ok = i32(0)
+const bench_io_too_large = i32(2)
+
+pub const wire_magic = 'RBNCH001'
+pub const schema_version = u16(1)
+pub const max_baseline_samples = 25_000
+pub const max_baseline_frame_bytes = 4 * 1024 * 1024 // 4 MiB ceiling
+
+// Local stable error codes for module bench.baseline (50300..50399).
+pub const err_invalid_config = 50301
+pub const err_uninitialized = 50302
+pub const err_corrupt_baseline = 50303
+pub const err_unsupported_version = 50304
+pub const err_checksum_mismatch = 50305
+pub const err_buffer_too_small = 50306
+pub const err_io_failed = 50307
+pub const err_limit_exceeded = 50308
+pub const err_missing_samples = 50309
+
+const wire_header_len = 18
+const wire_trailer_len = 4
+const wire_min_frame_len = wire_header_len + wire_trailer_len
+const wire_summary_len = 179
+const wire_valid_flags_mask = u32(0x1ffff)
+
+const flag_has_samples = u32(1) << 0
+const flag_has_alloc_summary = u32(1) << 1
+const flag_has_alloc_samples = u32(1) << 2
+const flag_has_overhead = u32(1) << 3
+const flag_has_bytes = u32(1) << 4
+const flag_physical_known = u32(1) << 5
+const flag_uniform_known = u32(1) << 6
+const flag_is_uniform = u32(1) << 7
+const flag_cache_line_known = u32(1) << 8
+const flag_l1d_known = u32(1) << 9
+const flag_l2_known = u32(1) << 10
+const flag_l3_known = u32(1) << 11
+const flag_is_little_endian = u32(1) << 12
+const flag_quality_checked = u32(1) << 13
+const flag_quality_passed = u32(1) << 14
+const flag_quality_has_digest = u32(1) << 15
+const flag_quality_has_score = u32(1) << 16
+
+const summary_flag_has_dispersion = u8(1) << 0
+const summary_flag_cv_valid = u8(1) << 1
+const summary_valid_flags_mask = u8(0x03)
+
+pub enum StoragePolicy {
+	unset
+	summary_only
+	summary_and_samples
+}
+
+pub struct Baseline {
+pub:
+	schema_ver                  u16
+	storage_policy              StoragePolicy
+	recorded_at                 clock.Timestamp
+	case_name                   bench.Label
+	env                         bench.Environment
+	unit                        bench.FunctionalUnit
+	protocol                    bench.RunProtocol
+	warmup_iters_executed       u64
+	calibrated_iters_per_sample u64
+	overhead_per_sample_ns      u64
+	has_overhead                bool
+	total_elapsed_ns            u64
+	ns_per_op_summary           analysis.DistributionSummary
+	alloc_bytes_per_op_summary  analysis.DistributionSummary
+	quality                     bench.QualityObservation
+	work_sink                   u64
+	valid                       bool
+mut:
+	ns_per_op_samples   []f64
+	alloc_bytes_samples []f64
+	has_alloc_samples   bool
+}
+
+// from_report constructs a single-owner Baseline snapshot from a live RunReport.
+pub fn from_report(report &bench.RunReport, recorded_at clock.Timestamp, policy StoragePolicy) !Baseline {
+	if report == unsafe { nil } || !report.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid or uninitialized RunReport')
+	}
+	if !recorded_at.is_valid() {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid recorded_at timestamp')
+	}
+	if policy == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unset storage policy')
+	}
+	n := report.sample_count()
+	if n < 1 || n > max_baseline_samples {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'sample count out of range')
+	}
+	if !report.ns_per_op_summary.valid || report.ns_per_op_summary.count != n {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid ns_per_op_summary in RunReport')
+	}
+
+	has_alloc_summary := report.alloc_bytes_per_op_summary.valid
+	mut ns_samples := []f64{}
+	mut alloc_samples := []f64{}
+	mut has_alloc_samples := false
+	mut ok := false
+	defer {
+		if !ok {
+			if ns_samples.len > 0 || ns_samples.cap > 0 {
+				unsafe { ns_samples.free() }
+			}
+			if alloc_samples.len > 0 || alloc_samples.cap > 0 {
+				unsafe { alloc_samples.free() }
+			}
+		}
+	}
+
+	if policy == .summary_and_samples {
+		if !memory.check_array_metadata_cap(n, u64(sizeof(f64))) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'sample count exceeds array capacity')
+		}
+		ns_samples = []f64{len: n, cap: n}
+		report.copy_ns_per_op_into(mut ns_samples)!
+		if has_alloc_summary {
+			alloc_samples = []f64{len: n, cap: n}
+			report.copy_metric_into(.alloc_bytes_per_op, mut alloc_samples)!
+			has_alloc_samples = true
+		}
+	}
+
+	ok = true
+	return Baseline{
+		schema_ver:                  schema_version
+		storage_policy:              policy
+		recorded_at:                 recorded_at
+		case_name:                   report.case_name
+		env:                         report.env
+		unit:                        report.unit
+		protocol:                    report.protocol
+		warmup_iters_executed:       report.warmup_iters_executed
+		calibrated_iters_per_sample: report.calibrated_iters_per_sample
+		overhead_per_sample_ns:      report.overhead_per_sample_ns
+		has_overhead:                report.has_overhead
+		total_elapsed_ns:            report.total_elapsed_ns
+		ns_per_op_summary:           report.ns_per_op_summary
+		alloc_bytes_per_op_summary:  report.alloc_bytes_per_op_summary
+		quality:                     report.quality
+		work_sink:                   report.work_sink
+		valid:                       true
+		ns_per_op_samples:           ns_samples
+		alloc_bytes_samples:         alloc_samples
+		has_alloc_samples:           has_alloc_samples
+	}
+}
+
+// is_valid reports whether b is a live, valid Baseline.
+pub fn (b &Baseline) is_valid() bool {
+	if b == unsafe { nil } || !b.valid || b.schema_ver != schema_version
+		|| b.storage_policy == .unset || !b.recorded_at.is_valid() || b.case_name.is_empty()
+		|| !b.env.is_valid() || !b.unit.is_valid() || !b.ns_per_op_summary.valid
+		|| b.ns_per_op_summary.count < 1 || b.ns_per_op_summary.count > max_baseline_samples {
+		return false
+	}
+	if b.storage_policy == .summary_and_samples {
+		if b.ns_per_op_samples.len != b.ns_per_op_summary.count {
+			return false
+		}
+		if b.has_alloc_samples {
+			if !b.alloc_bytes_per_op_summary.valid
+				|| b.alloc_bytes_samples.len != b.ns_per_op_summary.count {
+				return false
+			}
+		} else if b.alloc_bytes_samples.len != 0 {
+			return false
+		}
+	} else {
+		if b.ns_per_op_samples.len != 0 || b.has_alloc_samples || b.alloc_bytes_samples.len != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// has_samples reports whether b stores raw sample arrays.
+pub fn (b &Baseline) has_samples() bool {
+	return b.is_valid() && b.storage_policy == .summary_and_samples && b.ns_per_op_samples.len > 0
+}
+
+// sample_count returns the number of stored samples (0 when summary_only or invalid).
+pub fn (b &Baseline) sample_count() int {
+	if !b.has_samples() {
+		return 0
+	}
+	return b.ns_per_op_samples.len
+}
+
+// ns_per_op_view returns a borrowed non-owning view of ns_per_op samples (never free).
+pub fn (b &Baseline) ns_per_op_view() []f64 {
+	if !b.has_samples() {
+		return []f64{}
+	}
+	return b.ns_per_op_samples
+}
+
+// alloc_bytes_view returns a borrowed non-owning view of alloc_bytes_per_op samples (never free).
+pub fn (b &Baseline) alloc_bytes_view() []f64 {
+	if !b.has_samples() || !b.has_alloc_samples {
+		return []f64{}
+	}
+	return b.alloc_bytes_samples
+}
+
+// destroy frees owned sample slices and zeroes b idempotently.
+pub fn (mut b Baseline) destroy() {
+	if b.ns_per_op_samples.len > 0 || b.ns_per_op_samples.cap > 0 {
+		unsafe { b.ns_per_op_samples.free() }
+	}
+	if b.alloc_bytes_samples.len > 0 || b.alloc_bytes_samples.cap > 0 {
+		unsafe { b.alloc_bytes_samples.free() }
+	}
+	b = Baseline{}
+}
+
+fn put_u16_le(mut dst []u8, pos int, v u16) {
+	dst[pos] = u8(v & 0xff)
+	dst[pos + 1] = u8((v >> 8) & 0xff)
+}
+
+fn put_u32_le(mut dst []u8, pos int, v u32) {
+	dst[pos] = u8(v & 0xff)
+	dst[pos + 1] = u8((v >> 8) & 0xff)
+	dst[pos + 2] = u8((v >> 16) & 0xff)
+	dst[pos + 3] = u8((v >> 24) & 0xff)
+}
+
+fn put_i32_le(mut dst []u8, pos int, v i32) {
+	put_u32_le(mut dst, pos, u32(v))
+}
+
+fn put_u64_le(mut dst []u8, pos int, v u64) {
+	dst[pos] = u8(v & 0xff)
+	dst[pos + 1] = u8((v >> 8) & 0xff)
+	dst[pos + 2] = u8((v >> 16) & 0xff)
+	dst[pos + 3] = u8((v >> 24) & 0xff)
+	dst[pos + 4] = u8((v >> 32) & 0xff)
+	dst[pos + 5] = u8((v >> 40) & 0xff)
+	dst[pos + 6] = u8((v >> 48) & 0xff)
+	dst[pos + 7] = u8((v >> 56) & 0xff)
+}
+
+fn put_i64_le(mut dst []u8, pos int, v i64) {
+	put_u64_le(mut dst, pos, u64(v))
+}
+
+fn put_f64_le(mut dst []u8, pos int, v f64) {
+	put_u64_le(mut dst, pos, math.f64_bits(v))
+}
+
+fn get_u16_le(src []u8, pos int) u16 {
+	return u16(src[pos]) | (u16(src[pos + 1]) << 8)
+}
+
+fn get_u32_le(src []u8, pos int) u32 {
+	return u32(src[pos]) | (u32(src[pos + 1]) << 8) | (u32(src[pos + 2]) << 16) | (u32(src[pos + 3]) << 24)
+}
+
+fn get_i32_le(src []u8, pos int) i32 {
+	return i32(get_u32_le(src, pos))
+}
+
+fn get_u64_le(src []u8, pos int) u64 {
+	return u64(src[pos]) | (u64(src[pos + 1]) << 8) | (u64(src[pos + 2]) << 16) | (u64(src[pos + 3]) << 24) | (u64(src[pos + 4]) << 32) | (u64(src[pos + 5]) << 40) | (u64(src[pos + 6]) << 48) | (u64(src[pos + 7]) << 56)
+}
+
+fn get_i64_le(src []u8, pos int) i64 {
+	return i64(get_u64_le(src, pos))
+}
+
+fn get_f64_le(src []u8, pos int) f64 {
+	return math.f64_from_bits(get_u64_le(src, pos))
+}
+
+fn put_label(mut dst []u8, pos int, lbl bench.Label) !int {
+	n := lbl.len()
+	dst[pos] = u8(n)
+	if n > 0 {
+		_ = lbl.format_into(mut dst[pos + 1..pos + 1 + n])!
+	}
+	return pos + 1 + n
+}
+
+fn put_summary(mut dst []u8, pos int, s analysis.DistributionSummary) int {
+	mut p := pos
+	put_u32_le(mut dst, p, u32(s.count))
+	p += 4
+	dst[p] = u8(int(s.quantile_method))
+	p++
+	dst[p] = u8(int(s.outlier_policy))
+	p++
+	mut sflags := u8(0)
+	if s.has_dispersion {
+		sflags |= summary_flag_has_dispersion
+	}
+	if s.cv_valid {
+		sflags |= summary_flag_cv_valid
+	}
+	dst[p] = sflags
+	p++
+
+	vals := [
+		s.min,
+		s.max,
+		s.mean,
+		s.variance,
+		s.std_dev,
+		s.std_err,
+		s.trimmed_mean,
+		s.trim_fraction,
+		s.p05,
+		s.p25,
+		s.p50,
+		s.p75,
+		s.p90,
+		s.p95,
+		s.p99,
+		s.p999,
+		s.iqr,
+		s.mad,
+		s.cv,
+	]!
+	for v in vals {
+		put_f64_le(mut dst, p, v)
+		p += 8
+	}
+	put_u32_le(mut dst, p, u32(s.low_mild_outliers))
+	p += 4
+	put_u32_le(mut dst, p, u32(s.low_severe_outliers))
+	p += 4
+	put_u32_le(mut dst, p, u32(s.high_mild_outliers))
+	p += 4
+	put_u32_le(mut dst, p, u32(s.high_severe_outliers))
+	p += 4
+	put_u32_le(mut dst, p, u32(s.total_outliers))
+	p += 4
+	return p
+}
+
+fn compute_payload_len(b &Baseline) !int {
+	mut n := u64(0)
+	n += 19 // recorded_at
+	n += u64(1 + b.case_name.len())
+	n += 49 // Environment fixed fields
+	n += u64(1 + b.env.os_label().len())
+	n += u64(1 + b.env.toolchain_label().len())
+	n += u64(1 + b.env.machine_tag().len())
+	n += 6 // RunProtocol
+	n += 40 // FunctionalUnit fixed fields
+	n += u64(1 + b.unit.unit_label().len())
+	n += 40 // Run counters
+	n += 16 // QualityObservation
+	n += u64(wire_summary_len) // ns_per_op_summary
+	if b.alloc_bytes_per_op_summary.valid {
+		n += u64(wire_summary_len)
+	}
+	if b.storage_policy == .summary_and_samples {
+		n += 4
+		n += u64(b.ns_per_op_samples.len) * 8
+		if b.has_alloc_samples {
+			n += u64(b.alloc_bytes_samples.len) * 8
+		}
+	}
+	total := u64(wire_header_len) + n + u64(wire_trailer_len)
+	if total > u64(max_baseline_frame_bytes) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'baseline frame exceeds max_baseline_frame_bytes')
+	}
+	return int(n)
+}
+
+// encoded_size returns the exact byte length of b's encoded RBNCH001 frame.
+pub fn (b &Baseline) encoded_size() !int {
+	if !b.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid or uninitialized baseline')
+	}
+	payload_len := compute_payload_len(b)!
+	return wire_header_len + payload_len + wire_trailer_len
+}
+
+fn build_wire_flags(b &Baseline) u32 {
+	mut flags := u32(0)
+	if b.storage_policy == .summary_and_samples {
+		flags |= flag_has_samples
+	}
+	if b.alloc_bytes_per_op_summary.valid {
+		flags |= flag_has_alloc_summary
+	}
+	if b.has_alloc_samples {
+		flags |= flag_has_alloc_samples
+	}
+	if b.has_overhead {
+		flags |= flag_has_overhead
+	}
+	if b.unit.has_bytes() {
+		flags |= flag_has_bytes
+	}
+	if b.env.physical_known() {
+		flags |= flag_physical_known
+	}
+	if b.env.uniform_known() {
+		flags |= flag_uniform_known
+	}
+	if b.env.is_uniform() {
+		flags |= flag_is_uniform
+	}
+	if b.env.cache_line_known() {
+		flags |= flag_cache_line_known
+	}
+	if b.env.l1d_known() {
+		flags |= flag_l1d_known
+	}
+	if b.env.l2_known() {
+		flags |= flag_l2_known
+	}
+	if b.env.l3_known() {
+		flags |= flag_l3_known
+	}
+	if b.env.is_little_endian() {
+		flags |= flag_is_little_endian
+	}
+	if b.quality.checked {
+		flags |= flag_quality_checked
+	}
+	if b.quality.passed {
+		flags |= flag_quality_passed
+	}
+	if b.quality.has_digest {
+		flags |= flag_quality_has_digest
+	}
+	if b.quality.has_score {
+		flags |= flag_quality_has_score
+	}
+	return flags
+}
+
+// encode_into serializes b into dst atomically, failing with err_buffer_too_small if undersized.
+pub fn (b &Baseline) encode_into(mut dst []u8) !int {
+	if !b.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid or uninitialized baseline')
+	}
+	payload_len := compute_payload_len(b)!
+	total_len := wire_header_len + payload_len + wire_trailer_len
+	if dst.len < total_len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer too small for encoded baseline')
+	}
+
+	// Header (18 bytes)
+	for i := 0; i < 8; i++ {
+		dst[i] = wire_magic[i]
+	}
+	put_u16_le(mut dst, 8, schema_version)
+	put_u32_le(mut dst, 10, build_wire_flags(b))
+	put_u32_le(mut dst, 14, u32(payload_len))
+
+	mut p := wire_header_len
+	// 1. recorded_at
+	put_i64_le(mut dst, p, b.recorded_at.unix_seconds())
+	p += 8
+	put_i32_le(mut dst, p, i32(b.recorded_at.nanoseconds()))
+	p += 4
+	put_i32_le(mut dst, p, i32(b.recorded_at.offset_minutes()))
+	p += 4
+	dst[p] = u8(int(b.recorded_at.offset_kind()))
+	p++
+	dst[p] = b.recorded_at.frac_digits()
+	p++
+	dst[p] = u8(int(b.recorded_at.source()))
+	p++
+
+	// 2. case_name
+	p = put_label(mut dst, p, b.case_name)!
+
+	// 3. Environment
+	dst[p] = u8(int(b.env.arch()))
+	p++
+	put_u64_le(mut dst, p, b.env.cpu_feature_bits())
+	p += 8
+	put_u32_le(mut dst, p, u32(b.env.logical_cores()))
+	p += 4
+	put_u32_le(mut dst, p, u32(b.env.physical_cores()))
+	p += 4
+	put_u32_le(mut dst, p, b.env.cache_line_bytes())
+	p += 4
+	put_u64_le(mut dst, p, b.env.l1d_bytes())
+	p += 8
+	put_u64_le(mut dst, p, b.env.l2_bytes())
+	p += 8
+	put_u64_le(mut dst, p, b.env.l3_bytes())
+	p += 8
+	dst[p] = u8(b.env.pointer_bits())
+	p++
+	dst[p] = u8(int(b.env.memory_mode()))
+	p++
+	dst[p] = u8(int(b.env.build_profile()))
+	p++
+	dst[p] = u8(int(b.env.clock_kind()))
+	p++
+	p = put_label(mut dst, p, b.env.os_label())!
+	p = put_label(mut dst, p, b.env.toolchain_label())!
+	p = put_label(mut dst, p, b.env.machine_tag())!
+
+	// 4. RunProtocol
+	dst[p] = u8(int(b.protocol.warmup_policy))
+	p++
+	dst[p] = u8(int(b.protocol.batch_policy))
+	p++
+	dst[p] = u8(int(b.protocol.overhead_policy))
+	p++
+	dst[p] = u8(int(b.protocol.quality_policy))
+	p++
+	dst[p] = u8(int(b.protocol.counter_policy))
+	p++
+	dst[p] = u8(int(b.protocol.alloc_policy))
+	p++
+
+	// 5. FunctionalUnit
+	dim := b.unit.work_unit().dimension()
+	put_u64_le(mut dst, p, b.unit.ops_per_iter())
+	p += 8
+	put_u64_le(mut dst, p, b.unit.bytes_per_iter())
+	p += 8
+	dst[p] = u8(dim.length)
+	p++
+	dst[p] = u8(dim.mass)
+	p++
+	dst[p] = u8(dim.time)
+	p++
+	dst[p] = u8(dim.current)
+	p++
+	dst[p] = u8(dim.temperature)
+	p++
+	dst[p] = u8(dim.amount)
+	p++
+	dst[p] = u8(dim.luminous)
+	p++
+	dst[p] = u8(dim.information)
+	p++
+	put_f64_le(mut dst, p, b.unit.work_unit().scale())
+	p += 8
+	put_f64_le(mut dst, p, b.unit.work_unit().offset())
+	p += 8
+	p = put_label(mut dst, p, b.unit.unit_label())!
+
+	// 6. Run counters
+	put_u64_le(mut dst, p, b.warmup_iters_executed)
+	p += 8
+	put_u64_le(mut dst, p, b.calibrated_iters_per_sample)
+	p += 8
+	put_u64_le(mut dst, p, b.overhead_per_sample_ns)
+	p += 8
+	put_u64_le(mut dst, p, b.total_elapsed_ns)
+	p += 8
+	put_u64_le(mut dst, p, b.work_sink)
+	p += 8
+
+	// 7. QualityObservation
+	put_u64_le(mut dst, p, b.quality.output_digest)
+	p += 8
+	put_f64_le(mut dst, p, b.quality.score)
+	p += 8
+
+	// 8. ns_per_op_summary
+	p = put_summary(mut dst, p, b.ns_per_op_summary)
+
+	// 9. Optional alloc_bytes_per_op_summary
+	if b.alloc_bytes_per_op_summary.valid {
+		p = put_summary(mut dst, p, b.alloc_bytes_per_op_summary)
+	}
+
+	// 10. Optional sample arrays
+	if b.storage_policy == .summary_and_samples {
+		put_u32_le(mut dst, p, u32(b.ns_per_op_samples.len))
+		p += 4
+		for v in b.ns_per_op_samples {
+			put_f64_le(mut dst, p, v)
+			p += 8
+		}
+		if b.has_alloc_samples {
+			for v in b.alloc_bytes_samples {
+				put_f64_le(mut dst, p, v)
+				p += 8
+			}
+		}
+	}
+
+	// Trailer: Castagnoli CRC32C LE
+	crc := bits.crc32c(dst[..total_len - wire_trailer_len])
+	put_u32_le(mut dst, p, crc)
+	return total_len
+}
+
+fn decode_offset_kind(v u8) !clock.OffsetKind {
+	return match v {
+		0 { clock.OffsetKind.utc_z }
+		1 { clock.OffsetKind.fixed_offset }
+		2 { clock.OffsetKind.unknown_local }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid offset_kind') }
+	}
+}
+
+fn decode_time_source(v u8) !clock.TimeSource {
+	return match v {
+		1 { clock.TimeSource.system_utc }
+		2 { clock.TimeSource.system_local }
+		3 { clock.TimeSource.manual }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid time_source') }
+	}
+}
+
+fn decode_arch(v u8) !cpu.Arch {
+	return match v {
+		0 { cpu.Arch.unknown }
+		1 { cpu.Arch.amd64 }
+		2 { cpu.Arch.arm64 }
+		3 { cpu.Arch.x86 }
+		4 { cpu.Arch.riscv64 }
+		5 { cpu.Arch.other }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid cpu arch') }
+	}
+}
+
+fn decode_memory_mode(v u8) !realtime.MemoryMode {
+	return match v {
+		1 { realtime.MemoryMode.gc_default }
+		2 { realtime.MemoryMode.gc_none }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid memory_mode') }
+	}
+}
+
+fn decode_build_profile(v u8) !bench.BuildProfile {
+	return match v {
+		1 { bench.BuildProfile.debug }
+		2 { bench.BuildProfile.release_prod }
+		3 { bench.BuildProfile.sanitizer }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid build_profile') }
+	}
+}
+
+fn decode_clock_kind(v u8) !bench.ClockKind {
+	return match v {
+		1 { bench.ClockKind.os_monotonic }
+		2 { bench.ClockKind.manual_virtual }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid clock_kind') }
+	}
+}
+
+fn decode_warmup_policy(v u8) !bench.WarmupPolicy {
+	return match v {
+		1 { bench.WarmupPolicy.disabled }
+		2 { bench.WarmupPolicy.fixed_iters }
+		3 { bench.WarmupPolicy.fixed_duration_ns }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid warmup_policy') }
+	}
+}
+
+fn decode_batch_policy(v u8) !bench.BatchPolicy {
+	return match v {
+		1 { bench.BatchPolicy.fixed_iters }
+		2 { bench.BatchPolicy.target_sample_ns }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid batch_policy') }
+	}
+}
+
+fn decode_overhead_policy(v u8) !bench.OverheadPolicy {
+	return match v {
+		1 { bench.OverheadPolicy.disabled }
+		2 { bench.OverheadPolicy.measure_only }
+		3 { bench.OverheadPolicy.subtract_clamped }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid overhead_policy') }
+	}
+}
+
+fn decode_quality_policy(v u8) !bench.QualityPolicy {
+	return match v {
+		1 { bench.QualityPolicy.disabled }
+		2 { bench.QualityPolicy.record_only }
+		3 { bench.QualityPolicy.require_pass }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid quality_policy') }
+	}
+}
+
+fn decode_counter_policy(v u8) !bench.CounterUsagePolicy {
+	return match v {
+		1 { bench.CounterUsagePolicy.disabled }
+		2 { bench.CounterUsagePolicy.attach_optional }
+		3 { bench.CounterUsagePolicy.attach_required }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid counter_policy') }
+	}
+}
+
+fn decode_alloc_policy(v u8) !bench.AllocUsagePolicy {
+	return match v {
+		1 { bench.AllocUsagePolicy.disabled }
+		2 { bench.AllocUsagePolicy.attach_tracker }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid alloc_policy') }
+	}
+}
+
+fn decode_quantile_method(v u8) !analysis.QuantileMethod {
+	return match v {
+		1 { analysis.QuantileMethod.nearest_rank }
+		2 { analysis.QuantileMethod.linear_r7 }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid quantile_method') }
+	}
+}
+
+fn decode_outlier_policy(v u8) !analysis.OutlierPolicy {
+	return match v {
+		1 { analysis.OutlierPolicy.none }
+		2 { analysis.OutlierPolicy.tukey_iqr }
+		3 { analysis.OutlierPolicy.modified_z_mad }
+		else { errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid outlier_policy') }
+	}
+}
+
+fn decode_label_view(payload []u8, pos int, required bool) !(string, int) {
+	if pos >= payload.len {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated label length')
+	}
+	n := int(payload[pos])
+	if n > bench.max_label_len || (required && n == 0) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid label length')
+	}
+	if payload.len - (pos + 1) < n {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated label bytes')
+	}
+	if n == 0 {
+		return '', pos + 1
+	}
+	view := unsafe { tos(&payload[pos + 1], n) }
+	return view, pos + 1 + n
+}
+
+fn decode_summary(payload []u8, pos int) !(analysis.DistributionSummary, int) {
+	if payload.len - pos < wire_summary_len {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated distribution summary')
+	}
+	mut p := pos
+	count_u32 := get_u32_le(payload, p)
+	p += 4
+	if count_u32 == 0 || count_u32 > u32(max_baseline_samples) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid summary count')
+	}
+	count := int(count_u32)
+	q_method := decode_quantile_method(payload[p])!
+	p++
+	o_policy := decode_outlier_policy(payload[p])!
+	p++
+	sflags := payload[p]
+	p++
+	if (sflags & ~summary_valid_flags_mask) != 0 {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'unknown summary flag bits')
+	}
+	has_dispersion := (sflags & summary_flag_has_dispersion) != 0
+	cv_valid := (sflags & summary_flag_cv_valid) != 0
+	if has_dispersion != (count >= 2) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid summary dispersion flag')
+	}
+
+	min_v := get_f64_le(payload, p)
+	max_v := get_f64_le(payload, p + 8)
+	mean_v := get_f64_le(payload, p + 16)
+	var_v := get_f64_le(payload, p + 24)
+	std_dev_v := get_f64_le(payload, p + 32)
+	std_err_v := get_f64_le(payload, p + 40)
+	trimmed_v := get_f64_le(payload, p + 48)
+	trim_frac_v := get_f64_le(payload, p + 56)
+	p05_v := get_f64_le(payload, p + 64)
+	p25_v := get_f64_le(payload, p + 72)
+	p50_v := get_f64_le(payload, p + 80)
+	p75_v := get_f64_le(payload, p + 88)
+	p90_v := get_f64_le(payload, p + 96)
+	p95_v := get_f64_le(payload, p + 104)
+	p99_v := get_f64_le(payload, p + 112)
+	p999_v := get_f64_le(payload, p + 120)
+	iqr_v := get_f64_le(payload, p + 128)
+	mad_v := get_f64_le(payload, p + 136)
+	cv_v := get_f64_le(payload, p + 144)
+	p += 152
+
+	vals := [min_v, max_v, mean_v, var_v, std_dev_v, std_err_v, trimmed_v, trim_frac_v, p05_v,
+		p25_v, p50_v, p75_v, p90_v, p95_v, p99_v, p999_v, iqr_v, mad_v, cv_v]!
+	for v in vals {
+		if !math.is_finite(v) {
+			return errors.new_literal(err_corrupt_baseline, .corrupt, 'non-finite summary value')
+		}
+	}
+	if trim_frac_v < 0.0 || trim_frac_v >= 0.5 {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid summary trim_fraction')
+	}
+	if min_v < 0.0 || var_v < 0.0 || std_dev_v < 0.0 || std_err_v < 0.0 || iqr_v < 0.0
+		|| mad_v < 0.0 || cv_v < 0.0 {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'negative non-negative summary field')
+	}
+	if min_v > p05_v || p05_v > p25_v || p25_v > p50_v || p50_v > p75_v || p75_v > p90_v
+		|| p90_v > p95_v || p95_v > p99_v || p99_v > p999_v || p999_v > max_v {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'quantile monotonicity violation')
+	}
+	if mean_v < min_v || mean_v > max_v || trimmed_v < min_v || trimmed_v > max_v {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'mean out of [min, max] bounds')
+	}
+	if cv_valid && (!has_dispersion || mean_v == 0.0) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid cv_valid flag')
+	}
+
+	lm := get_u32_le(payload, p)
+	ls := get_u32_le(payload, p + 4)
+	hm := get_u32_le(payload, p + 8)
+	hs := get_u32_le(payload, p + 12)
+	tot := get_u32_le(payload, p + 16)
+	p += 20
+
+	sum_outliers := u64(lm) + u64(ls) + u64(hm) + u64(hs)
+	if sum_outliers != u64(tot) || u64(tot) > u64(count_u32) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'outlier count mismatch')
+	}
+
+	return analysis.DistributionSummary{
+		count:                count
+		min:                  min_v
+		max:                  max_v
+		mean:                 mean_v
+		has_dispersion:       has_dispersion
+		variance:             var_v
+		std_dev:              std_dev_v
+		std_err:              std_err_v
+		trimmed_mean:         trimmed_v
+		trim_fraction:        trim_frac_v
+		p05:                  p05_v
+		p25:                  p25_v
+		p50:                  p50_v
+		p75:                  p75_v
+		p90:                  p90_v
+		p95:                  p95_v
+		p99:                  p99_v
+		p999:                 p999_v
+		iqr:                  iqr_v
+		mad:                  mad_v
+		cv:                   cv_v
+		cv_valid:             cv_valid
+		low_mild_outliers:    int(lm)
+		low_severe_outliers:  int(ls)
+		high_mild_outliers:   int(hm)
+		high_severe_outliers: int(hs)
+		total_outliers:       int(tot)
+		quantile_method:      q_method
+		outlier_policy:       o_policy
+		valid:                true
+	}, p
+}
+
+// decode parses and validates an RBNCH001 frame into an owned Baseline.
+pub fn decode(data []u8) !Baseline {
+	if data.len > max_baseline_frame_bytes {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'baseline frame exceeds max_baseline_frame_bytes')
+	}
+	if data.len < wire_min_frame_len {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'baseline frame too short')
+	}
+	for i := 0; i < 8; i++ {
+		if data[i] != wire_magic[i] {
+			return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid baseline magic')
+		}
+	}
+	ver := get_u16_le(data, 8)
+	if ver != schema_version {
+		return errors.new_literal(err_unsupported_version, .unsupported, 'unsupported baseline schema version')
+	}
+	flags := get_u32_le(data, 10)
+	payload_len := get_u32_le(data, 14)
+	if u64(wire_header_len) + u64(payload_len) + u64(wire_trailer_len) != u64(data.len) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'payload_len does not match frame length')
+	}
+
+	expected_crc := bits.crc32c(data[..data.len - wire_trailer_len])
+	actual_crc := get_u32_le(data, data.len - wire_trailer_len)
+	if expected_crc != actual_crc {
+		return errors.new_literal(err_checksum_mismatch, .corrupt, 'baseline CRC32C checksum mismatch')
+	}
+
+	if (flags & ~wire_valid_flags_mask) != 0 {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'unknown baseline flag bits')
+	}
+
+	has_samples := (flags & flag_has_samples) != 0
+	has_alloc_summary := (flags & flag_has_alloc_summary) != 0
+	has_alloc_samples := (flags & flag_has_alloc_samples) != 0
+	has_overhead := (flags & flag_has_overhead) != 0
+	has_bytes := (flags & flag_has_bytes) != 0
+	physical_known := (flags & flag_physical_known) != 0
+	uniform_known := (flags & flag_uniform_known) != 0
+	is_uniform := (flags & flag_is_uniform) != 0
+	cache_line_known := (flags & flag_cache_line_known) != 0
+	l1d_known := (flags & flag_l1d_known) != 0
+	l2_known := (flags & flag_l2_known) != 0
+	l3_known := (flags & flag_l3_known) != 0
+	is_little_endian := (flags & flag_is_little_endian) != 0
+	quality_checked := (flags & flag_quality_checked) != 0
+	quality_passed := (flags & flag_quality_passed) != 0
+	quality_has_digest := (flags & flag_quality_has_digest) != 0
+	quality_has_score := (flags & flag_quality_has_score) != 0
+
+	if has_alloc_samples && (!has_samples || !has_alloc_summary) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'has_alloc_samples requires has_samples and has_alloc_summary')
+	}
+	if is_uniform && !uniform_known {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'is_uniform requires uniform_known')
+	}
+	if quality_passed && !quality_checked {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'quality_passed requires quality_checked')
+	}
+
+	payload := data[wire_header_len..data.len - wire_trailer_len]
+	mut p := 0
+
+	// 1. recorded_at (19 bytes)
+	if payload.len - p < 19 {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated recorded_at')
+	}
+	sec := get_i64_le(payload, p)
+	nsec := get_i32_le(payload, p + 8)
+	off_m := get_i32_le(payload, p + 12)
+	off_k := decode_offset_kind(payload[p + 16])!
+	fdig := payload[p + 17]
+	src := decode_time_source(payload[p + 18])!
+	p += 19
+	recorded_at := clock.new_timestamp(sec, int(nsec), int(off_m), off_k, fdig, src) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid recorded_at timestamp')
+	}
+
+	// 2. case_name
+	case_str, p2 := decode_label_view(payload, p, true)!
+	p = p2
+	case_name := bench.new_label(case_str) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid case_name label')
+	}
+
+	// 3. Environment (49 bytes fixed + 3 labels)
+	if payload.len - p < 49 {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated environment')
+	}
+	arch := decode_arch(payload[p])!
+	cpu_feats := get_u64_le(payload, p + 1)
+	logical_u32 := get_u32_le(payload, p + 9)
+	physical_u32 := get_u32_le(payload, p + 13)
+	cache_line_bytes := get_u32_le(payload, p + 17)
+	l1d_bytes := get_u64_le(payload, p + 21)
+	l2_bytes := get_u64_le(payload, p + 29)
+	l3_bytes := get_u64_le(payload, p + 37)
+	ptr_bits := int(payload[p + 45])
+	mem_mode := decode_memory_mode(payload[p + 46])!
+	build_prof := decode_build_profile(payload[p + 47])!
+	clk_kind := decode_clock_kind(payload[p + 48])!
+	p += 49
+
+	if logical_u32 > u32(max_i32) || physical_u32 > u32(max_i32) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'core count overflow')
+	}
+	os_str, p3 := decode_label_view(payload, p, true)!
+	p = p3
+	tc_str, p4 := decode_label_view(payload, p, true)!
+	p = p4
+	mach_str, p5 := decode_label_view(payload, p, false)!
+	p = p5
+
+	env := bench.synthetic_environment(bench.EnvironmentSpec{
+		arch:             arch
+		cpu_feature_bits: cpu_feats
+		logical_cores:    int(logical_u32)
+		physical_cores:   int(physical_u32)
+		physical_known:   physical_known
+		is_uniform:       is_uniform
+		uniform_known:    uniform_known
+		cache_line_bytes: cache_line_bytes
+		cache_line_known: cache_line_known
+		l1d_bytes:        l1d_bytes
+		l1d_known:        l1d_known
+		l2_bytes:         l2_bytes
+		l2_known:         l2_known
+		l3_bytes:         l3_bytes
+		l3_known:         l3_known
+		pointer_bits:     ptr_bits
+		is_little_endian: is_little_endian
+		os_label:         os_str
+		toolchain_label:  tc_str
+		memory_mode:      mem_mode
+		build_profile:    build_prof
+		clock_kind:       clk_kind
+		machine_tag:      mach_str
+	}) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid environment fields')
+	}
+
+	// 4. RunProtocol (6 bytes)
+	if payload.len - p < 6 {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated protocol')
+	}
+	protocol := bench.RunProtocol{
+		warmup_policy:   decode_warmup_policy(payload[p])!
+		batch_policy:    decode_batch_policy(payload[p + 1])!
+		overhead_policy: decode_overhead_policy(payload[p + 2])!
+		quality_policy:  decode_quality_policy(payload[p + 3])!
+		counter_policy:  decode_counter_policy(payload[p + 4])!
+		alloc_policy:    decode_alloc_policy(payload[p + 5])!
+	}
+	p += 6
+
+	// 5. FunctionalUnit (40 bytes + label)
+	if payload.len - p < 40 {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated functional unit')
+	}
+	ops_per_iter := get_u64_le(payload, p)
+	bytes_per_iter := get_u64_le(payload, p + 8)
+	dim := units.Dimension{
+		length:      i8(payload[p + 16])
+		mass:        i8(payload[p + 17])
+		time:        i8(payload[p + 18])
+		current:     i8(payload[p + 19])
+		temperature: i8(payload[p + 20])
+		amount:      i8(payload[p + 21])
+		luminous:    i8(payload[p + 22])
+		information: i8(payload[p + 23])
+	}
+	u_scale := get_f64_le(payload, p + 24)
+	u_offset := get_f64_le(payload, p + 32)
+	p += 40
+	unit_str, p6 := decode_label_view(payload, p, true)!
+	p = p6
+
+	work_unit := units.new_unit(dim, u_scale, u_offset) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid work unit')
+	}
+	unit := bench.new_dimensional_unit(ops_per_iter, bytes_per_iter, has_bytes, work_unit,
+		unit_str) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid functional unit')
+	}
+
+	// 6. Run counters (40 bytes)
+	if payload.len - p < 40 {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated run counters')
+	}
+	warmup_iters := get_u64_le(payload, p)
+	calibrated_iters := get_u64_le(payload, p + 8)
+	overhead_ns := get_u64_le(payload, p + 16)
+	total_elapsed_ns := get_u64_le(payload, p + 24)
+	work_sink := get_u64_le(payload, p + 32)
+	p += 40
+
+	// 7. QualityObservation (16 bytes)
+	if payload.len - p < 16 {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated quality observation')
+	}
+	q_digest := get_u64_le(payload, p)
+	q_score := get_f64_le(payload, p + 8)
+	p += 16
+	if quality_has_score && !math.is_finite(q_score) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'non-finite quality score')
+	}
+	quality := bench.QualityObservation{
+		checked:       quality_checked
+		passed:        quality_passed
+		output_digest: q_digest
+		has_digest:    quality_has_digest
+		score:         q_score
+		has_score:     quality_has_score
+	}
+
+	// 8. ns_per_op_summary
+	ns_summary, p7 := decode_summary(payload, p)!
+	p = p7
+
+	// 9. Optional alloc_bytes_per_op_summary
+	mut alloc_summary := analysis.DistributionSummary{}
+	if has_alloc_summary {
+		alloc_summary, p = decode_summary(payload, p)!
+		if alloc_summary.count != ns_summary.count {
+			return errors.new_literal(err_corrupt_baseline, .corrupt, 'alloc summary count mismatch')
+		}
+	}
+
+	// 10. Optional sample arrays
+	mut ns_samples := []f64{}
+	mut alloc_samples := []f64{}
+	mut ok := false
+	defer {
+		if !ok {
+			if ns_samples.len > 0 || ns_samples.cap > 0 {
+				unsafe { ns_samples.free() }
+			}
+			if alloc_samples.len > 0 || alloc_samples.cap > 0 {
+				unsafe { alloc_samples.free() }
+			}
+		}
+	}
+
+	if has_samples {
+		if payload.len - p < 4 {
+			return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated sample_count')
+		}
+		sc_u32 := get_u32_le(payload, p)
+		p += 4
+		if sc_u32 == 0 || sc_u32 > u32(max_baseline_samples)
+			|| int(sc_u32) != ns_summary.count {
+			return errors.new_literal(err_corrupt_baseline, .corrupt, 'sample_count mismatch')
+		}
+		sc := int(sc_u32)
+		if !memory.check_array_metadata_cap(sc, u64(sizeof(f64))) {
+			return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'sample_count exceeds array capacity')
+		}
+		need_bytes := u64(sc) * 8 * (if has_alloc_samples { u64(2) } else { u64(1) })
+		if u64(payload.len - p) < need_bytes {
+			return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated sample array')
+		}
+		ns_samples = []f64{len: sc, cap: sc}
+		mut obs_ns_min := math.inf(1)
+		mut obs_ns_max := math.inf(-1)
+		for i := 0; i < sc; i++ {
+			v := get_f64_le(payload, p)
+			p += 8
+			if !math.is_finite(v) || v < 0.0 {
+				return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid ns_per_op sample')
+			}
+			if v < obs_ns_min {
+				obs_ns_min = v
+			}
+			if v > obs_ns_max {
+				obs_ns_max = v
+			}
+			ns_samples[i] = v
+		}
+		if math.f64_bits(obs_ns_min) != math.f64_bits(ns_summary.min)
+			|| math.f64_bits(obs_ns_max) != math.f64_bits(ns_summary.max) {
+			return errors.new_literal(err_corrupt_baseline, .corrupt, 'ns_per_op samples min/max mismatch summary')
+		}
+		if has_alloc_samples {
+			if alloc_summary.count != sc {
+				return errors.new_literal(err_corrupt_baseline, .corrupt, 'alloc summary count mismatch')
+			}
+			alloc_samples = []f64{len: sc, cap: sc}
+			mut obs_al_min := math.inf(1)
+			mut obs_al_max := math.inf(-1)
+			for i := 0; i < sc; i++ {
+				v := get_f64_le(payload, p)
+				p += 8
+				if !math.is_finite(v) || v < 0.0 {
+					return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid alloc_bytes sample')
+				}
+				if v < obs_al_min {
+					obs_al_min = v
+				}
+				if v > obs_al_max {
+					obs_al_max = v
+				}
+				alloc_samples[i] = v
+			}
+			if math.f64_bits(obs_al_min) != math.f64_bits(alloc_summary.min)
+				|| math.f64_bits(obs_al_max) != math.f64_bits(alloc_summary.max) {
+				return errors.new_literal(err_corrupt_baseline, .corrupt, 'alloc_bytes samples min/max mismatch summary')
+			}
+		}
+	}
+
+	if p != payload.len {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'trailing unconsumed bytes in baseline payload')
+	}
+
+	ok = true
+	return Baseline{
+		schema_ver:                  schema_version
+		storage_policy:              if has_samples {
+			StoragePolicy.summary_and_samples
+		} else {
+			StoragePolicy.summary_only
+		}
+		recorded_at:                 recorded_at
+		case_name:                   case_name
+		env:                         env
+		unit:                        unit
+		protocol:                    protocol
+		warmup_iters_executed:       warmup_iters
+		calibrated_iters_per_sample: calibrated_iters
+		overhead_per_sample_ns:      overhead_ns
+		has_overhead:                has_overhead
+		total_elapsed_ns:            total_elapsed_ns
+		ns_per_op_summary:           ns_summary
+		alloc_bytes_per_op_summary:  alloc_summary
+		quality:                     quality
+		work_sink:                   work_sink
+		valid:                       true
+		ns_per_op_samples:           ns_samples
+		alloc_bytes_samples:         alloc_samples
+		has_alloc_samples:           has_alloc_samples
+	}
+}
+
+fn ensure_parent_dirs(path string) ! {
+	mut last_sep := -1
+	for i := 0; i < path.len; i++ {
+		if path[i] == `/` || path[i] == `\\` {
+			last_sep = i
+		}
+	}
+	if last_sep <= 0 {
+		return
+	}
+
+	mut dir_buf := []u8{len: last_sep + 1, cap: last_sep + 1}
+	defer {
+		unsafe { dir_buf.free() }
+	}
+	for i := 0; i < last_sep; i++ {
+		dir_buf[i] = path[i]
+	}
+
+	for i := 1; i <= last_sep; i++ {
+		is_sep := i == last_sep || path[i] == `/` || path[i] == `\\`
+		if !is_sep {
+			continue
+		}
+		// Skip Windows drive root like "C:"
+		if i == 2 && dir_buf[1] == `:` {
+			continue
+		}
+		saved := dir_buf[i]
+		dir_buf[i] = 0
+		_ = unsafe { C.bench_baseline_mkdir_single(&char(&dir_buf[0])) }
+		dir_buf[i] = saved
+	}
+}
+
+fn alloc_c_path(path string) ![]u8 {
+	if path == '' {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'path must not be empty')
+	}
+	for i := 0; i < path.len; i++ {
+		if path[i] == 0 {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'path contains NUL byte')
+		}
+	}
+	mut cpath := []u8{len: path.len + 1, cap: path.len + 1}
+	for i := 0; i < path.len; i++ {
+		cpath[i] = path[i]
+	}
+	cpath[path.len] = 0
+	return cpath
+}
+
+fn alloc_c_tmp_path(path string) ![]u8 {
+	if path == '' {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'path must not be empty')
+	}
+	for i := 0; i < path.len; i++ {
+		if path[i] == 0 {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'path contains NUL byte')
+		}
+	}
+	mut cpath := []u8{len: path.len + 5, cap: path.len + 5}
+	for i := 0; i < path.len; i++ {
+		cpath[i] = path[i]
+	}
+	cpath[path.len] = `.`
+	cpath[path.len + 1] = `t`
+	cpath[path.len + 2] = `m`
+	cpath[path.len + 3] = `p`
+	cpath[path.len + 4] = 0
+	return cpath
+}
+
+// save_file encodes b and writes it atomically to path, creating missing parent directories.
+pub fn save_file(path string, b &Baseline) ! {
+	mut cpath := alloc_c_path(path)!
+	defer {
+		unsafe { cpath.free() }
+	}
+	mut ctmp := alloc_c_tmp_path(path)!
+	defer {
+		unsafe { ctmp.free() }
+	}
+	if b == unsafe { nil } || !b.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid or uninitialized baseline')
+	}
+
+	sz := b.encoded_size()!
+	mut buf := []u8{len: sz, cap: sz}
+	defer {
+		unsafe { buf.free() }
+	}
+	n := b.encode_into(mut buf)!
+
+	ensure_parent_dirs(path)!
+
+	rc := unsafe {
+		C.bench_baseline_write_atomic(&char(&cpath[0]), &char(&ctmp[0]), &buf[0], u64(n))
+	}
+	if rc != bench_io_ok {
+		return errors.new_literal(err_io_failed, .unavailable, 'failed to write baseline file')
+	}
+}
+
+// load_file reads a baseline file from path and decodes it with full validation.
+pub fn load_file(path string) !Baseline {
+	mut cpath := alloc_c_path(path)!
+	defer {
+		unsafe { cpath.free() }
+	}
+
+	mut buf := []u8{len: max_baseline_frame_bytes, cap: max_baseline_frame_bytes}
+	defer {
+		unsafe { buf.free() }
+	}
+	mut out_len := u64(0)
+	rc := unsafe {
+		C.bench_baseline_read_file(&char(&cpath[0]), &buf[0], u64(max_baseline_frame_bytes),
+			&out_len)
+	}
+	if rc == bench_io_too_large {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'baseline file exceeds max_baseline_frame_bytes')
+	}
+	if rc != bench_io_ok {
+		return errors.new_literal(err_io_failed, .unavailable, 'failed to open or read baseline file')
+	}
+	if out_len < u64(wire_min_frame_len) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'baseline file too short')
+	}
+	return decode(buf[..int(out_len)])
+}
+
+// compare_against_baseline compares a live candidate RunReport against a persisted Baseline.
+pub fn compare_against_baseline(base &Baseline, candidate &bench.RunReport, cfg bench.BenchCompareConfig) !bench.RegressionReport {
+	if base == unsafe { nil } || !base.is_valid() || candidate == unsafe { nil }
+		|| !candidate.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid or uninitialized baseline or candidate')
+	}
+	if !base.has_samples() {
+		return errors.new_literal(err_missing_samples, .unavailable, 'baseline has no stored samples')
+	}
+	if cfg.metric == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unset metric kind')
+	}
+
+	base_n := base.sample_count()
+	cand_n := candidate.sample_count()
+	mut base_vals := []f64{len: base_n, cap: base_n}
+	defer {
+		unsafe { base_vals.free() }
+	}
+	mut cand_vals := []f64{len: cand_n, cap: cand_n}
+	defer {
+		unsafe { cand_vals.free() }
+	}
+
+	mut base_avail := true
+	ns_view := base.ns_per_op_view()
+	match cfg.metric {
+		.ns_per_op {
+			for i := 0; i < base_n; i++ {
+				base_vals[i] = ns_view[i]
+			}
+		}
+		.ops_per_sec {
+			for i := 0; i < base_n; i++ {
+				v := ns_view[i]
+				if v <= 0.0 {
+					base_avail = false
+					break
+				}
+				r := 1e9 / v
+				if !math.is_finite(r) {
+					base_avail = false
+					break
+				}
+				base_vals[i] = r
+			}
+		}
+		.bytes_per_sec {
+			if !base.unit.has_bytes() {
+				base_avail = false
+			} else {
+				bpo := f64(base.unit.bytes_per_iter()) / f64(base.unit.ops_per_iter())
+				for i := 0; i < base_n; i++ {
+					v := ns_view[i]
+					if v <= 0.0 {
+						base_avail = false
+						break
+					}
+					r := (1e9 / v) * bpo
+					if !math.is_finite(r) {
+						base_avail = false
+						break
+					}
+					base_vals[i] = r
+				}
+			}
+		}
+		.alloc_bytes_per_op {
+			if !base.has_alloc_samples {
+				base_avail = false
+			} else {
+				alloc_view := base.alloc_bytes_view()
+				for i := 0; i < base_n; i++ {
+					base_vals[i] = alloc_view[i]
+				}
+			}
+		}
+		.allocs_per_op {
+			base_avail = false
+		}
+		.unset {
+			base_avail = false
+		}
+	}
+
+	mut cand_avail := true
+	candidate.copy_metric_into(cfg.metric, mut cand_vals) or {
+		if err.code() != bench.err_metric_unavailable {
+			return err
+		}
+		errors.destroy_error(err)
+		cand_avail = false
+	}
+
+	return bench.compare_series(bench.CompareSeries{
+		name:      base.case_name
+		env:       base.env
+		unit:      base.unit
+		protocol:  base.protocol
+		quality:   base.quality
+		values:    base_vals
+		available: base_avail
+		valid:     true
+	}, bench.CompareSeries{
+		name:      candidate.case_name
+		env:       candidate.env
+		unit:      candidate.unit
+		protocol:  candidate.protocol
+		quality:   candidate.quality
+		values:    cand_vals
+		available: cand_avail
+		valid:     true
+	}, cfg)
+}

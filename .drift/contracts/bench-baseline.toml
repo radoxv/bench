@@ -1,0 +1,133 @@
+drift = "0.3"
+id = "bench-baseline"
+intent = "Verify bench.baseline: versioned CRC32C-framed RBNCH001 binary encoding and lossless decoding for summary_only and summary_and_samples, checksum/version/truncation/trailing-byte/unknown-flag fail-closed rejection, file save/load persistence, unified compare_against_baseline gating, and deterministic RFC 8259 JSON formatting."
+
+[use]
+profile = "bench-api@1"
+
+[scope]
+surface = "bench.baseline"
+writes = ["state", "out", "fs"]
+reads = ["fs"]
+indirect = "none"
+
+[bind]
+code = ["baseline/**"]
+
+[cases.encode-decode-roundtrip-with-samples]
+at = ["unit"]
+writes = ["out"]
+when.operation = "roundtrip_with_samples"
+when.int_input = 8
+when.int_arg = 250
+then.ok = true
+then.error_code = ""
+then.int_output = 8
+then.float_output = 250.0
+then.bool_output = true
+
+[cases.encode-decode-summary-only-preserves-summary-and-protocol]
+at = ["unit"]
+writes = ["out"]
+when.operation = "roundtrip_summary_only"
+when.int_input = 6
+when.int_arg = 180
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.float_output = 180.0
+then.bool_output = false
+
+[cases.decode-crc32c-bitflip-rejected]
+at = ["unit"]
+writes = []
+when.operation = "decode_crc_corrupt"
+then.ok = false
+then.error_code = "50305"
+then.category = "corrupt"
+
+[cases.decode-unsupported-schema-version-rejected]
+at = ["unit"]
+writes = []
+when.operation = "decode_bad_version"
+when.int_input = 99
+then.ok = false
+then.error_code = "50304"
+then.category = "unsupported"
+
+[cases.decode-truncated-frame-rejected]
+at = ["unit"]
+writes = []
+when.operation = "decode_truncated"
+then.ok = false
+then.error_code = "50303"
+then.category = "corrupt"
+
+[cases.decode-trailing-bytes-rejected]
+at = ["unit"]
+writes = []
+when.operation = "decode_trailing"
+then.ok = false
+then.error_code = "50303"
+then.category = "corrupt"
+
+[cases.decode-unknown-flags-valid-crc-rejected]
+at = ["unit"]
+writes = []
+when.operation = "decode_unknown_flags"
+then.ok = false
+then.error_code = "50303"
+then.category = "corrupt"
+
+[cases.compare-against-summary-only-fails-missing-samples]
+at = ["unit"]
+writes = []
+when.operation = "compare_summary_only_error"
+then.ok = false
+then.error_code = "50309"
+then.category = "unavailable"
+
+[cases.compare-against-decoded-baseline-matches-live-regression]
+at = ["unit"]
+writes = ["out"]
+when.operation = "compare_decoded_regression"
+when.int_input = 100
+when.int_arg = 160
+then.ok = true
+then.error_code = ""
+then.status = "regressed"
+then.float_output = 0.6
+
+[cases.save-load-file-roundtrip]
+at = ["unit"]
+writes = ["fs"]
+when.operation = "file_save_load"
+when.text_arg = ".build/drift-baseline/sub/case.rbnch"
+then.ok = true
+then.error_code = ""
+then.int_output = 6
+then.float_output = 250.0
+
+[cases.format-json-escaped-rfc8259-and-null-missing]
+at = ["unit"]
+writes = ["out"]
+when.operation = "format_json_valid"
+when.text_arg = "case\"quoted\\slash"
+then.ok = true
+then.error_code = ""
+then.text_output = "case\"quoted\\slash"
+then.bool_output = true
+
+[cases.format-json-undersized-buffer-fails-atomic]
+at = ["unit"]
+writes = []
+when.operation = "format_json_buffer_too_small"
+then.ok = false
+then.error_code = "50306"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:d7b64567b720"
+assurance_ref = "dr2a:0615c8a437ac"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:54:55Z

@@ -1,0 +1,148 @@
+drift = "0.3"
+id = "bench-analysis"
+intent = "Verify bench.analysis: distinct linear_r7 vs nearest_rank quantiles, error-atomic Tukey and MAD outlier classification, deterministic Lanczos/Lentz Student-t CDF and critical values, Welch t-test and Mann-Whitney U with consistent candidate-vs-baseline orientation and Cliff's delta, seeded with-replacement bootstrap CIs, and strict per-rule compare_samples verdicts."
+
+[use]
+profile = "bench-api@1"
+
+[scope]
+surface = "bench.analysis"
+writes = ["out"]
+reads = []
+indirect = "none"
+
+[bind]
+code = ["analysis/**"]
+
+[cases.quantile-linear-r7-distinguishes-from-nearest-rank]
+at = ["unit"]
+writes = []
+when.operation = "quantile_r7_vs_nearest"
+when.samples = [0.0, 10.0]
+when.float_input = 0.25
+then.ok = true
+then.error_code = ""
+then.float_output = 2.5
+then.float_secondary = 0.0
+
+[cases.classify-outliers-tukey-severe]
+at = ["unit"]
+writes = ["out"]
+when.operation = "outliers_tukey"
+when.samples = [10.0, 10.5, 11.0, 10.2, 10.8, 10.4, 50.0]
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.status = "high_severe"
+
+[cases.classify-outliers-undersized-buffer-fails-atomic]
+at = ["unit"]
+writes = []
+when.operation = "outliers_buffer_too_small"
+when.samples = [10.0, 20.0, 30.0]
+then.ok = false
+then.error_code = "50211"
+then.category = "invalid_input"
+
+[cases.classify-outliers-modified-z-mad]
+at = ["unit"]
+writes = ["out"]
+when.operation = "outliers_mad"
+when.samples = [10.0, 10.1, 10.2, 9.9, 10.0, 10.1, 100.0]
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.status = "high_severe"
+
+[cases.summarize-nan-input-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "summarize_nan_rejected"
+then.ok = false
+then.error_code = "50205"
+then.category = "invalid_input"
+
+[cases.student-t-cdf-and-two-sided-p-cauchy-exact]
+at = ["unit"]
+writes = []
+when.operation = "student_t_exact"
+when.float_input = 1.0
+when.float_arg = 1.0
+then.ok = true
+then.error_code = ""
+then.float_output = 0.75
+then.float_secondary = 0.5
+
+[cases.welch-t-test-separated-and-zero-variance]
+at = ["unit"]
+writes = []
+when.operation = "welch_separated"
+when.samples = [100.0, 102.0, 98.0, 101.0, 99.0]
+when.samples_b = [120.0, 122.0, 118.0, 121.0, 119.0]
+then.ok = true
+then.error_code = ""
+then.float_output = 8.0
+then.bool_output = true
+
+[cases.mann-whitney-u-and-cliffs-delta-ties]
+at = ["unit"]
+writes = []
+when.operation = "mann_whitney_ties"
+when.samples = [1.0, 2.0, 2.0, 3.0]
+when.samples_b = [2.0, 3.0, 4.0, 5.0]
+then.ok = true
+then.error_code = ""
+then.float_output = 13.5
+then.float_secondary = 0.6875
+
+[cases.bootstrap-ci-with-replacement-nondegenerate-and-reproducible]
+at = ["unit"]
+writes = []
+when.operation = "bootstrap_nondegenerate"
+when.samples = [100.0, 105.0, 98.0, 110.0, 102.0, 97.0, 104.0, 101.0]
+when.int_input = 42
+when.int_arg = 500
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.compare-samples-regressed-under-bootstrap]
+at = ["unit"]
+writes = []
+when.operation = "compare_regressed_bootstrap"
+when.samples = [100.0, 101.0, 99.0, 100.5, 99.5, 100.2, 99.8, 100.1]
+when.samples_b = [140.0, 141.0, 139.0, 140.5, 139.5, 140.2, 139.8, 140.1]
+when.int_input = 77
+then.ok = true
+then.error_code = ""
+then.status = "regressed"
+then.float_output = 0.4
+
+[cases.compare-samples-insufficient-samples-inconclusive]
+at = ["unit"]
+writes = []
+when.operation = "compare_insufficient_inconclusive"
+when.samples = [10.0, 11.0, 12.0]
+when.samples_b = [20.0, 21.0, 22.0]
+when.int_input = 10
+then.ok = true
+then.error_code = ""
+then.status = "inconclusive"
+then.reason = "insufficient_samples"
+
+[cases.compare-samples-contradictory-welch-median-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "compare_welch_median_rejected"
+when.samples = [10.0, 11.0, 12.0, 13.0, 14.0]
+when.samples_b = [10.0, 11.0, 12.0, 13.0, 14.0]
+then.ok = false
+then.error_code = "50201"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:9814b3439327"
+assurance_ref = "dr2a:8ed29cbcb67f"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:54:55Z
