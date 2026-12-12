@@ -102,11 +102,15 @@ pub fn from_report(report &bench.RunReport, recorded_at clock.Timestamp, policy 
 	if report == unsafe { nil } || !report.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid or uninitialized RunReport')
 	}
+	report.protocol.validate() or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid RunReport protocol')
+	}
 	if !recorded_at.is_valid() {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid recorded_at timestamp')
 	}
-	if policy == .unset {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'unset storage policy')
+	if policy !in [.summary_only, .summary_and_samples] {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid storage policy')
 	}
 	n := report.sample_count()
 	if n < 1 || n > max_baseline_samples {
@@ -173,9 +177,14 @@ pub fn from_report(report &bench.RunReport, recorded_at clock.Timestamp, policy 
 // is_valid reports whether b is a live, valid Baseline.
 pub fn (b &Baseline) is_valid() bool {
 	if b == unsafe { nil } || !b.valid || b.schema_ver != schema_version
-		|| b.storage_policy == .unset || !b.recorded_at.is_valid() || b.case_name.is_empty()
+		|| b.storage_policy !in [.summary_only, .summary_and_samples]
+		|| !b.recorded_at.is_valid() || b.case_name.is_empty()
 		|| !b.env.is_valid() || !b.unit.is_valid() || !b.ns_per_op_summary.valid
 		|| b.ns_per_op_summary.count < 1 || b.ns_per_op_summary.count > max_baseline_samples {
+		return false
+	}
+	b.protocol.validate() or {
+		errors.destroy_error(err)
 		return false
 	}
 	if b.storage_policy == .summary_and_samples {
@@ -393,6 +402,103 @@ fn compute_payload_len(b &Baseline) !int {
 	return int(n)
 }
 
+fn summary_wire_error(s analysis.DistributionSummary) string {
+	if s.has_dispersion != (s.count >= 2) {
+		return 'invalid summary dispersion flag'
+	}
+	vals := [s.min, s.max, s.mean, s.variance, s.std_dev, s.std_err, s.trimmed_mean, s.trim_fraction,
+		s.p05, s.p25, s.p50, s.p75, s.p90, s.p95, s.p99, s.p999, s.iqr, s.mad, s.cv]!
+	for v in vals {
+		if !math.is_finite(v) {
+			return 'non-finite summary value'
+		}
+	}
+	if s.trim_fraction < 0.0 || s.trim_fraction >= 0.5 {
+		return 'invalid summary trim_fraction'
+	}
+	if s.min < 0.0 || s.variance < 0.0 || s.std_dev < 0.0 || s.std_err < 0.0 || s.iqr < 0.0
+		|| s.mad < 0.0 || s.cv < 0.0 {
+		return 'negative non-negative summary field'
+	}
+	if s.min > s.p05 || s.p05 > s.p25 || s.p25 > s.p50 || s.p50 > s.p75 || s.p75 > s.p90
+		|| s.p90 > s.p95 || s.p95 > s.p99 || s.p99 > s.p999 || s.p999 > s.max {
+		return 'quantile monotonicity violation'
+	}
+	if s.mean < s.min || s.mean > s.max || s.trimmed_mean < s.min || s.trimmed_mean > s.max {
+		return 'mean out of [min, max] bounds'
+	}
+	if s.cv_valid && (!s.has_dispersion || s.mean == 0.0) {
+		return 'invalid cv_valid flag'
+	}
+	counts := [s.low_mild_outliers, s.low_severe_outliers, s.high_mild_outliers,
+		s.high_severe_outliers]!
+	mut sum := 0
+	for n in counts {
+		if n < 0 || n > s.count {
+			return 'outlier count mismatch'
+		}
+		sum += n
+	}
+	if sum != s.total_outliers || sum > s.count {
+		return 'outlier count mismatch'
+	}
+	return ''
+}
+
+fn summary_can_encode(s analysis.DistributionSummary) bool {
+	return s.quantile_method in [.nearest_rank, .linear_r7]
+		&& s.outlier_policy in [.none, .tukey_iqr, .modified_z_mad] && summary_wire_error(s) == ''
+}
+
+fn samples_match_summary(samples []f64, summary analysis.DistributionSummary) bool {
+	mut observed_min := math.inf(1)
+	mut observed_max := math.inf(-1)
+	for v in samples {
+		if !math.is_finite(v) || v < 0.0 {
+			return false
+		}
+		if v < observed_min {
+			observed_min = v
+		}
+		if v > observed_max {
+			observed_max = v
+		}
+	}
+	return math.f64_bits(observed_min) == math.f64_bits(summary.min)
+		&& math.f64_bits(observed_max) == math.f64_bits(summary.max)
+}
+
+fn (b &Baseline) validate_for_encode() ! {
+	if !b.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid or uninitialized baseline')
+	}
+	if b.recorded_at.offset_kind() !in [.utc_z, .fixed_offset, .unknown_local]
+		|| b.recorded_at.source() !in [.system_utc, .system_local, .manual]
+		|| b.env.arch() !in [.unknown, .amd64, .arm64, .x86, .riscv64, .other]
+		|| b.env.memory_mode() !in [.gc_default, .gc_none]
+		|| b.env.build_profile() !in [.debug, .release_prod, .sanitizer]
+		|| b.env.clock_kind() !in [.os_monotonic, .manual_virtual]
+		|| b.env.logical_cores() > max_i32 || b.env.physical_cores() > max_i32 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'baseline timestamp or environment cannot be encoded')
+	}
+	if (b.quality.passed && !b.quality.checked)
+		|| (b.quality.has_score && !math.is_finite(b.quality.score)) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid baseline quality observation')
+	}
+	if !summary_can_encode(b.ns_per_op_summary)
+		|| (b.alloc_bytes_per_op_summary.valid
+			&& (b.alloc_bytes_per_op_summary.count != b.ns_per_op_summary.count
+				|| !summary_can_encode(b.alloc_bytes_per_op_summary))) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid baseline distribution summary')
+	}
+	if (b.storage_policy == .summary_and_samples
+		&& !samples_match_summary(b.ns_per_op_samples, b.ns_per_op_summary))
+		|| (b.has_alloc_samples && !samples_match_summary(b.alloc_bytes_samples,
+			b.alloc_bytes_per_op_summary)) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'baseline samples do not match summary')
+	}
+}
+
 // encoded_size returns the exact byte length of b's encoded RBNCH001 frame.
 pub fn (b &Baseline) encoded_size() !int {
 	if !b.is_valid() {
@@ -458,11 +564,9 @@ fn build_wire_flags(b &Baseline) u32 {
 	return flags
 }
 
-// encode_into serializes b into dst atomically, failing with err_buffer_too_small if undersized.
+// encode_into validates b before serializing it into dst; invalid baselines leave dst untouched.
 pub fn (b &Baseline) encode_into(mut dst []u8) !int {
-	if !b.is_valid() {
-		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid or uninitialized baseline')
-	}
+	b.validate_for_encode()!
 	payload_len := compute_payload_len(b)!
 	total_len := wire_header_len + payload_len + wire_trailer_len
 	if dst.len < total_len {
@@ -778,10 +882,6 @@ fn decode_summary(payload []u8, pos int) !(analysis.DistributionSummary, int) {
 	}
 	has_dispersion := (sflags & summary_flag_has_dispersion) != 0
 	cv_valid := (sflags & summary_flag_cv_valid) != 0
-	if has_dispersion != (count >= 2) {
-		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid summary dispersion flag')
-	}
-
 	min_v := get_f64_le(payload, p)
 	max_v := get_f64_le(payload, p + 8)
 	mean_v := get_f64_le(payload, p + 16)
@@ -803,31 +903,6 @@ fn decode_summary(payload []u8, pos int) !(analysis.DistributionSummary, int) {
 	cv_v := get_f64_le(payload, p + 144)
 	p += 152
 
-	vals := [min_v, max_v, mean_v, var_v, std_dev_v, std_err_v, trimmed_v, trim_frac_v, p05_v,
-		p25_v, p50_v, p75_v, p90_v, p95_v, p99_v, p999_v, iqr_v, mad_v, cv_v]!
-	for v in vals {
-		if !math.is_finite(v) {
-			return errors.new_literal(err_corrupt_baseline, .corrupt, 'non-finite summary value')
-		}
-	}
-	if trim_frac_v < 0.0 || trim_frac_v >= 0.5 {
-		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid summary trim_fraction')
-	}
-	if min_v < 0.0 || var_v < 0.0 || std_dev_v < 0.0 || std_err_v < 0.0 || iqr_v < 0.0
-		|| mad_v < 0.0 || cv_v < 0.0 {
-		return errors.new_literal(err_corrupt_baseline, .corrupt, 'negative non-negative summary field')
-	}
-	if min_v > p05_v || p05_v > p25_v || p25_v > p50_v || p50_v > p75_v || p75_v > p90_v
-		|| p90_v > p95_v || p95_v > p99_v || p99_v > p999_v || p999_v > max_v {
-		return errors.new_literal(err_corrupt_baseline, .corrupt, 'quantile monotonicity violation')
-	}
-	if mean_v < min_v || mean_v > max_v || trimmed_v < min_v || trimmed_v > max_v {
-		return errors.new_literal(err_corrupt_baseline, .corrupt, 'mean out of [min, max] bounds')
-	}
-	if cv_valid && (!has_dispersion || mean_v == 0.0) {
-		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid cv_valid flag')
-	}
-
 	lm := get_u32_le(payload, p)
 	ls := get_u32_le(payload, p + 4)
 	hm := get_u32_le(payload, p + 8)
@@ -835,12 +910,11 @@ fn decode_summary(payload []u8, pos int) !(analysis.DistributionSummary, int) {
 	tot := get_u32_le(payload, p + 16)
 	p += 20
 
-	sum_outliers := u64(lm) + u64(ls) + u64(hm) + u64(hs)
-	if sum_outliers != u64(tot) || u64(tot) > u64(count_u32) {
+	if lm > count_u32 || ls > count_u32 || hm > count_u32 || hs > count_u32 || tot > count_u32 {
 		return errors.new_literal(err_corrupt_baseline, .corrupt, 'outlier count mismatch')
 	}
 
-	return analysis.DistributionSummary{
+	summary := analysis.DistributionSummary{
 		count:                count
 		min:                  min_v
 		max:                  max_v
@@ -871,7 +945,12 @@ fn decode_summary(payload []u8, pos int) !(analysis.DistributionSummary, int) {
 		quantile_method:      q_method
 		outlier_policy:       o_policy
 		valid:                true
-	}, p
+	}
+	msg := summary_wire_error(summary)
+	if msg != '' {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, msg)
+	}
+	return summary, p
 }
 
 // decode parses and validates an RBNCH001 frame into an owned Baseline.
@@ -1142,50 +1221,24 @@ pub fn decode(data []u8) !Baseline {
 			return errors.new_literal(err_corrupt_baseline, .corrupt, 'truncated sample array')
 		}
 		ns_samples = []f64{len: sc, cap: sc}
-		mut obs_ns_min := math.inf(1)
-		mut obs_ns_max := math.inf(-1)
 		for i := 0; i < sc; i++ {
-			v := get_f64_le(payload, p)
+			ns_samples[i] = get_f64_le(payload, p)
 			p += 8
-			if !math.is_finite(v) || v < 0.0 {
-				return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid ns_per_op sample')
-			}
-			if v < obs_ns_min {
-				obs_ns_min = v
-			}
-			if v > obs_ns_max {
-				obs_ns_max = v
-			}
-			ns_samples[i] = v
 		}
-		if math.f64_bits(obs_ns_min) != math.f64_bits(ns_summary.min)
-			|| math.f64_bits(obs_ns_max) != math.f64_bits(ns_summary.max) {
-			return errors.new_literal(err_corrupt_baseline, .corrupt, 'ns_per_op samples min/max mismatch summary')
+		if !samples_match_summary(ns_samples, ns_summary) {
+			return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid or inconsistent ns_per_op samples')
 		}
 		if has_alloc_samples {
 			if alloc_summary.count != sc {
 				return errors.new_literal(err_corrupt_baseline, .corrupt, 'alloc summary count mismatch')
 			}
 			alloc_samples = []f64{len: sc, cap: sc}
-			mut obs_al_min := math.inf(1)
-			mut obs_al_max := math.inf(-1)
 			for i := 0; i < sc; i++ {
-				v := get_f64_le(payload, p)
+				alloc_samples[i] = get_f64_le(payload, p)
 				p += 8
-				if !math.is_finite(v) || v < 0.0 {
-					return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid alloc_bytes sample')
-				}
-				if v < obs_al_min {
-					obs_al_min = v
-				}
-				if v > obs_al_max {
-					obs_al_max = v
-				}
-				alloc_samples[i] = v
 			}
-			if math.f64_bits(obs_al_min) != math.f64_bits(alloc_summary.min)
-				|| math.f64_bits(obs_al_max) != math.f64_bits(alloc_summary.max) {
-				return errors.new_literal(err_corrupt_baseline, .corrupt, 'alloc_bytes samples min/max mismatch summary')
+			if !samples_match_summary(alloc_samples, alloc_summary) {
+				return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid or inconsistent alloc_bytes samples')
 			}
 		}
 	}

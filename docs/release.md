@@ -22,5 +22,5 @@
    on HEAD commits, CI runs, and DRIFT receipts before tagging.
 7. Run `make package` and verify both inner and outer `SHA256SUMS` manifests in
    `.build/dist` (confirming `*.v`, `*.h`, `docs/`, and `.github/SECURITY.md`
-   are included) before creating the annotated tag `v0.1.0` and publishing the
-   GitHub Release.
+   are included) before creating the annotated `v<version>` tag and publishing
+   the GitHub Release.

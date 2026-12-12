@@ -5,7 +5,7 @@ import bench.analysis
 import check.numerics
 import math
 
-pub const version = '0.1.0'
+pub const version = '0.1.1'
 pub const max_label_len = 64
 pub const max_run_samples = 25_000
 
@@ -368,11 +368,16 @@ pub fn compare(baseline &RunReport, candidate &RunReport, cfg BenchCompareConfig
 	}, cfg)
 }
 
-// compare_series compares two CompareSeries under the unified 5-gate regression pipeline.
+// compare_series validates inputs before applying the unified 5-gate regression pipeline.
 pub fn compare_series(baseline CompareSeries, candidate CompareSeries, cfg BenchCompareConfig) !RegressionReport {
 	validate_bench_compare_config(cfg)!
 	if !baseline.valid || !candidate.valid {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid CompareSeries')
+	}
+	baseline.protocol.validate()!
+	candidate.protocol.validate()!
+	if baseline.values.len == 0 || candidate.values.len == 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'CompareSeries must have samples')
 	}
 
 	env_compat := check_environment_compatibility(baseline.env, candidate.env, cfg.env_policy)!

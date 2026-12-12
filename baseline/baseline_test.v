@@ -232,6 +232,54 @@ fn test_round_trip_summary_and_samples_and_summary_only() {
 	assert dec2.ns_per_op_summary.count == 6
 }
 
+fn test_encode_rejects_unset_protocol_without_writing() {
+	mut rep, wall := make_test_report('invalid.protocol', 100, 0, false, false) or { panic(err) }
+	defer {
+		rep.destroy()
+	}
+	mut snapshot := from_report(&rep, wall, .summary_only) or { panic(err) }
+	defer {
+		snapshot.destroy()
+	}
+	invalid := Baseline{
+		...snapshot
+		protocol: bench.RunProtocol{
+			...snapshot.protocol
+			overhead_policy: .unset
+		}
+	}
+	sz := snapshot.encoded_size() or { panic(err) }
+	mut dst := []u8{len: sz, init: 0xa5}
+	defer {
+		unsafe { dst.free() }
+	}
+	assert !invalid.is_valid()
+	if _ := invalid.encode_into(mut dst) {
+		assert false
+	} else {
+		assert err.code() == err_uninitialized
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+	bad_summary := Baseline{
+		...snapshot
+		ns_per_op_summary: analysis.DistributionSummary{
+			...snapshot.ns_per_op_summary
+			mean: snapshot.ns_per_op_summary.max + 10.0
+		}
+	}
+	if _ := bad_summary.encode_into(mut dst) {
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+	for byte in dst {
+		assert byte == 0xa5
+	}
+}
+
 fn test_decode_negatives_and_semantic_validation() {
 	mut rep, wall := make_test_report('neg.case', 100, 16, false, true) or {
 		errors.destroy_error(err)

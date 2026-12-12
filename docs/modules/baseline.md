@@ -74,6 +74,11 @@ pub fn (mut b Baseline) destroy()
 
 ### Wire Framing (`RBNCH001`, Little-Endian, Schema Version 1)
 
+`from_report` and `Baseline.is_valid()` reject unset or unknown run policies.
+`encode_into` checks validity and wire constraints before writing, including
+the distribution summaries and their consistency with stored samples. The
+wire format is unchanged.
+
 Header (18 bytes fixed):
 - Offset `0..8`: `magic` (`'R','B','N','C','H','0','0','1'`)
 - Offset `8..10`: `schema_version` (`u16` LE == `1`; other -> `err_unsupported_version`)
