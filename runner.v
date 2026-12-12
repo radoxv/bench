@@ -72,6 +72,28 @@ pub:
 	alloc_policy    AllocUsagePolicy
 }
 
+// validate checks that every run policy is explicitly set to a supported value.
+pub fn (p RunProtocol) validate() ! {
+	if p.warmup_policy !in [.disabled, .fixed_iters, .fixed_duration_ns] {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid warmup_policy')
+	}
+	if p.batch_policy !in [.fixed_iters, .target_sample_ns] {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid batch_policy')
+	}
+	if p.overhead_policy !in [.disabled, .measure_only, .subtract_clamped] {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid overhead_policy')
+	}
+	if p.quality_policy !in [.disabled, .record_only, .require_pass] {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid quality_policy')
+	}
+	if p.counter_policy !in [.disabled, .attach_optional, .attach_required] {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid counter_policy')
+	}
+	if p.alloc_policy !in [.disabled, .attach_tracker] {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid alloc_policy')
+	}
+}
+
 pub struct CaseConfig {
 pub:
 	name          string
@@ -320,7 +342,7 @@ mut:
 	counter_deltas []counters.CounterDelta
 }
 
-fn validate_run_config(c Case, cfg RunConfig) ! {
+fn validate_run_config(c Case, cfg RunConfig) !RunProtocol {
 	if !c.is_valid() {
 		return errors.new_literal(err_invalid_case, .invalid_input, 'invalid benchmark case')
 	}
@@ -349,10 +371,17 @@ fn validate_run_config(c Case, cfg RunConfig) ! {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid summary_config')
 	}
 
+	protocol := RunProtocol{
+		warmup_policy:   cfg.warmup_policy
+		batch_policy:    cfg.batch_policy
+		overhead_policy: cfg.overhead_policy
+		quality_policy:  cfg.quality_policy
+		counter_policy:  cfg.counter_policy
+		alloc_policy:    cfg.alloc_policy
+	}
+	protocol.validate()!
+
 	match cfg.warmup_policy {
-		.unset {
-			return errors.new_literal(err_invalid_config, .invalid_input, 'unset warmup_policy')
-		}
 		.disabled {
 			if cfg.warmup_iters != 0 || cfg.warmup_duration_ns != 0 || cfg.warmup_max_iters != 0 {
 				return errors.new_literal(err_invalid_config, .invalid_input, 'unused warmup fields must be 0')
@@ -368,12 +397,10 @@ fn validate_run_config(c Case, cfg RunConfig) ! {
 				return errors.new_literal(err_invalid_config, .invalid_input, 'invalid fixed_duration_ns warmup configuration')
 			}
 		}
+		.unset {}
 	}
 
 	match cfg.batch_policy {
-		.unset {
-			return errors.new_literal(err_invalid_config, .invalid_input, 'unset batch_policy')
-		}
 		.fixed_iters {
 			if cfg.iters_per_sample == 0 || cfg.target_sample_ns != 0
 				|| cfg.min_iters_per_sample != 0 || cfg.max_iters_per_sample != 0 {
@@ -387,12 +414,10 @@ fn validate_run_config(c Case, cfg RunConfig) ! {
 				return errors.new_literal(err_invalid_config, .invalid_input, 'invalid target_sample_ns batch configuration')
 			}
 		}
+		.unset {}
 	}
 
 	match cfg.overhead_policy {
-		.unset {
-			return errors.new_literal(err_invalid_config, .invalid_input, 'unset overhead_policy')
-		}
 		.disabled {
 			if cfg.overhead_samples != 0 {
 				return errors.new_literal(err_invalid_config, .invalid_input, 'overhead_samples must be 0 when disabled')
@@ -403,16 +428,10 @@ fn validate_run_config(c Case, cfg RunConfig) ! {
 				return errors.new_literal(err_invalid_config, .invalid_input, 'overhead_samples must be in 3..max_run_samples')
 			}
 		}
-	}
-
-	if cfg.quality_policy == .unset {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'unset quality_policy')
+		.unset {}
 	}
 
 	match cfg.counter_policy {
-		.unset {
-			return errors.new_literal(err_invalid_config, .invalid_input, 'unset counter_policy')
-		}
 		.disabled {
 			if cfg.counter_set != unsafe { nil } {
 				return errors.new_literal(err_invalid_config, .invalid_input, 'counter_set must be nil when disabled')
@@ -426,12 +445,10 @@ fn validate_run_config(c Case, cfg RunConfig) ! {
 				return errors.new_literal(err_uninitialized, .invalid_input, 'counter_set is uninitialized or closed')
 			}
 		}
+		.unset {}
 	}
 
 	match cfg.alloc_policy {
-		.unset {
-			return errors.new_literal(err_invalid_config, .invalid_input, 'unset alloc_policy')
-		}
 		.disabled {
 			if cfg.alloc_tracker != unsafe { nil } {
 				return errors.new_literal(err_invalid_config, .invalid_input, 'alloc_tracker must be nil when disabled')
@@ -445,7 +462,9 @@ fn validate_run_config(c Case, cfg RunConfig) ! {
 				return errors.new_literal(err_uninitialized, .invalid_input, 'alloc_tracker is uninitialized')
 			}
 		}
+		.unset {}
 	}
+	return protocol
 }
 
 fn check_run_budget(clk context.MonotonicClockRef, run_start_ns u64, last_clock_ns u64, max_total_ns u64) !(u64, u64) {
@@ -589,7 +608,7 @@ fn check_required_counters(delta counters.CounterDelta) ! {
 
 // run executes c according to cfg and returns a single-owner RunReport.
 pub fn run(c Case, cfg RunConfig) !RunReport {
-	validate_run_config(c, cfg)!
+	protocol := validate_run_config(c, cfg)!
 
 	has_counters := cfg.counter_policy == .attach_optional || cfg.counter_policy == .attach_required
 	has_alloc := cfg.alloc_policy == .attach_tracker
@@ -857,14 +876,7 @@ pub fn run(c Case, cfg RunConfig) !RunReport {
 		case_name:                   c.name_lbl
 		env:                         c.env_val
 		unit:                        c.unit_val
-		protocol:                    RunProtocol{
-			warmup_policy:   cfg.warmup_policy
-			batch_policy:    cfg.batch_policy
-			overhead_policy: cfg.overhead_policy
-			quality_policy:  cfg.quality_policy
-			counter_policy:  cfg.counter_policy
-			alloc_policy:    cfg.alloc_policy
-		}
+		protocol:                    protocol
 		warmup_iters_executed:       warmup_iters_executed
 		calibrated_iters_per_sample: calibrated_iters
 		overhead_per_sample_ns:      overhead_ns

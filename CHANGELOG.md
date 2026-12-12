@@ -4,8 +4,12 @@ All notable changes to `radoxv/bench` are documented in this file.
 
 ## [Unreleased]
 
-- Initial `0.1.0` Phase-04 release candidate (`bench`, `bench.counters`,
-  `bench.analysis`, `bench.baseline`).
+## 0.1.1
+
+- Validate all six run policies before running, comparing, or persisting
+  benchmark results. Direct comparisons reject invalid protocols and empty
+  series, and baseline encoding rejects snapshots the decoder cannot read
+  without modifying the destination buffer.
 
 ## 0.1.0
 

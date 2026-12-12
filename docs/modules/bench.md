@@ -7,7 +7,7 @@
 ## 1. Version & Local Error Codes (`50000..50099`)
 
 ```v
-pub const version = '0.1.0'
+pub const version = '0.1.1'
 pub const max_label_len = 64
 pub const max_run_samples = 25_000
 
@@ -304,6 +304,8 @@ pub:
 	alloc_policy   AllocUsagePolicy
 }
 
+pub fn (p RunProtocol) validate() !
+
 pub struct CaseConfig {
 pub:
 	name          string
@@ -504,14 +506,18 @@ pub fn compare_series(baseline CompareSeries, candidate CompareSeries, cfg Bench
      `.ops_per_sec`/`.bytes_per_sec` require `.higher_is_better`; `quality_tol`
      and `quality_mode` must be zero unless `quality_policy == .require_score_within_tol`,
      and `.equal_any_nan` is forbidden for quality scores).
-  2. Gate precedence: (a) `env_policy` compatibility -> (b) `protocol`
+  2. Validate both series before checking compatibility. `valid: true` does
+     not bypass the non-empty sample requirement or `RunProtocol.validate()`,
+     which rejects unset and unknown policy values with `err_invalid_config`
+     (`.invalid_input`).
+  3. Gate precedence: (a) `env_policy` compatibility -> (b) `protocol`
      compatibility (`overhead_policy` must match unless `.allow_cross_machine`)
      -> (c) `unit.compatible_with` -> (d) `quality_policy` equivalence
      (under `.require_score_within_tol`, calls `numerics.compare(cand.score, base.score, quality_tol, quality_mode)`)
      -> (e) metric availability across all samples.
-  3. Under `MismatchPolicy.fail_error`, any gate failure returns its exact error
+  4. Under `MismatchPolicy.fail_error`, any gate failure returns its exact error
      code (`50009`/`50018`/`50010`/`50011`/`50012`). Under `.mark_inconclusive`,
      returns a valid `RegressionReport` with `verdict == .inconclusive` and the
      first failing `gate_reason`.
-  4. `copy_metric_into` validates all samples and `dst.len >= sample_count()`
+  5. `copy_metric_into` validates all samples and `dst.len >= sample_count()`
      before writing to `dst` (strictly error-atomic).

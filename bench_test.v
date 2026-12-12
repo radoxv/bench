@@ -950,6 +950,72 @@ fn work_between_samples_regress(mut b Bencher, ud voidptr) ! {
 	b.keep_u64(u64(st.calls))
 }
 
+fn test_compare_series_rejects_invalid_protocol_and_empty_samples() {
+	protocol := RunProtocol{
+		warmup_policy:   .disabled
+		batch_policy:    .fixed_iters
+		overhead_policy: .disabled
+		quality_policy:  .disabled
+		counter_policy:  .disabled
+		alloc_policy:    .disabled
+	}
+	values := [100.0, 100.0, 100.0, 100.0, 100.0]
+	defer {
+		unsafe { values.free() }
+	}
+	series := CompareSeries{
+		name:      new_label('direct') or { panic(err) }
+		env:       make_manual_env(.manual_virtual)
+		unit:      new_functional_unit(1, 'op') or { panic(err) }
+		protocol:  protocol
+		values:    values
+		available: true
+		valid:     true
+	}
+	cfg := BenchCompareConfig{
+		metric:          .ns_per_op
+		analysis:        default_compare_analysis_cfg(.lower_is_better)
+		env_policy:      .strict_identical
+		quality_policy:  .unchecked_acknowledged
+		mismatch_policy: .mark_inconclusive
+	}
+	invalid_overhead := CompareSeries{
+		...series
+		protocol: RunProtocol{
+			...protocol
+			overhead_policy: .unset
+		}
+	}
+	if _ := compare_series(invalid_overhead, invalid_overhead, cfg) {
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		assert errors.category_of(err) == .invalid_input
+		errors.destroy_error(err)
+	}
+	mut invalid_warmup := int(257)
+	empty := CompareSeries{
+		...series
+		values: []f64{}
+	}
+	bad_warmup := CompareSeries{
+		...series
+		protocol: RunProtocol{
+			...protocol
+			warmup_policy: unsafe { WarmupPolicy(invalid_warmup) }
+		}
+	}
+	for candidate in [bad_warmup, empty]! {
+		if _ := compare_series(series, candidate, cfg) {
+			assert false
+		} else {
+			assert err.code() == err_invalid_config
+			assert errors.category_of(err) == .invalid_input
+			errors.destroy_error(err)
+		}
+	}
+}
+
 fn test_digest_only_and_mixed_quality_gates() {
 	wall := clock.parse('2026-01-01T00:00:00Z') or { panic(err) }
 	mut mclk := clock.new_manual_clock(wall, 1000) or { panic(err) }
