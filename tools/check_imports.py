@@ -43,6 +43,7 @@ ALLOWED_RUNTIME_IMPORTS = {
         'base.errors',
         'base.resources',
         'memory',
+        'os',
         'sync.stdatomic',
     },
     'bench.analysis': {
