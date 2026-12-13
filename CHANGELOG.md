@@ -4,6 +4,8 @@ All notable changes to `radoxv/bench` are documented in this file.
 
 ## [Unreleased]
 
+## 0.2.0
+
 - **`bench.counters`:** add pure-V process memory telemetry (`counters/rss.v`:
   `MemoryBackendKind`, `ProcessMemorySnapshot`, `ProcessMemoryDelta`,
   `parse_linux_proc_status`, `read_process_memory`, `diff_process_memory`) with
