@@ -1,26 +1,30 @@
 # Module Specification — `bench.counters`
 
 **Import:** `import bench.counters`
-**Layer:** 0 (depends only on `base.errors`, `base.resources`, `memory`, `sync.stdatomic`)
-**Files:** `counters/counters.v`, `counters/counters_perf.h`, `counters/alloc.v`
+**Layer:** 0 (depends only on `base.errors`, `base.resources`, `memory`, `os`, `sync.stdatomic`)
+**Files:** `counters/counters.v`, `counters/counters_perf.h`, `counters/alloc.v`, `counters/rss.v`
 
 ## 1. Local Error Codes (`50100..50199`)
 
 ```v
 pub const max_counters_per_set = 16
+pub const max_proc_status_bytes = 65536
 
-pub const err_invalid_config = 50101      // .invalid_input
-pub const err_uninitialized = 50102       // .invalid_input
-pub const err_closed = 50103              // .closed
-pub const err_invalid_counter = 50104     // .invalid_input
-pub const err_duplicate_counter = 50105   // .conflict
-pub const err_limit_exceeded = 50106      // .limit_exceeded
-pub const err_counter_unsupported = 50107 // .unsupported
-pub const err_permission_denied = 50108   // .unavailable
-pub const err_counter_unavailable = 50109 // .unavailable
-pub const err_counter_overflow = 50110    // .invalid_input
-pub const err_snapshot_mismatch = 50111   // .conflict
-pub const err_clock_regression = 50112    // .conflict
+pub const err_invalid_config = 50101        // .invalid_input
+pub const err_uninitialized = 50102         // .invalid_input
+pub const err_closed = 50103                // .closed
+pub const err_invalid_counter = 50104       // .invalid_input
+pub const err_duplicate_counter = 50105     // .conflict
+pub const err_limit_exceeded = 50106        // .limit_exceeded
+pub const err_counter_unsupported = 50107   // .unsupported
+pub const err_permission_denied = 50108     // .unavailable
+pub const err_counter_unavailable = 50109   // .unavailable
+pub const err_counter_overflow = 50110      // .invalid_input
+pub const err_snapshot_mismatch = 50111     // .conflict
+pub const err_clock_regression = 50112      // .conflict
+pub const err_malformed_proc_status = 50113 // .invalid_input
+pub const err_duplicate_proc_field = 50114  // .conflict
+pub const err_proc_status_overflow = 50115  // .invalid_input
 ```
 
 ## 2. Hardware / OS Performance Counters (`counters.v` + `counters_perf.h`)
@@ -271,6 +275,17 @@ pub:
 
 pub fn snapshot_budget_gauge(budget &resources.Budget, scope_id u64, unit_is_bytes bool) !BudgetGaugeSnapshot
 pub fn diff_budget_gauge(start BudgetGaugeSnapshot, end BudgetGaugeSnapshot) !BudgetGaugeDelta
+
+// Separate allocator-scoped telemetry bridge over memory.Allocator (distinct from manual
+// AllocSnapshot and live-only BudgetGaugeSnapshot).
+pub struct AllocatorTelemetrySnapshot { /* private valid bool + is_valid() */ }
+pub fn (s AllocatorTelemetrySnapshot) is_valid() bool
+
+pub struct AllocatorTelemetryDelta { /* private valid bool + is_valid() */ }
+pub fn (d AllocatorTelemetryDelta) is_valid() bool
+
+pub fn snapshot_allocator(a &memory.Allocator) !AllocatorTelemetrySnapshot
+pub fn diff_allocator(start AllocatorTelemetrySnapshot, end AllocatorTelemetrySnapshot) !AllocatorTelemetryDelta
 ```
 
 **Hard invariants:**
@@ -285,3 +300,80 @@ pub fn diff_budget_gauge(start BudgetGaugeSnapshot, end BudgetGaugeSnapshot) !Bu
   `resources.Budget` (`err_uninitialized` / `err_closed` / `err_invalid_config`)
   and exposes ONLY live reservation changes (never claiming cumulative alloc or
   free counts).
+- `snapshot_allocator` / `diff_allocator` read atomic `memory.Allocator.stats()`
+  (`allocator_id`, `epoch`, `counters_overflowed`, cumulative payload/backing
+  alloc/free counters, and `peak_live_bytes`). Coverage is strictly
+  *allocator-scoped*: it observes only allocations issued through that
+  `memory.Allocator` handle and never observes direct `memory.Buffer[T]`,
+  `memory.AlignedBuffer[T]`, or `vcalloc` calls. `diff_allocator` rejects
+  invalid or mismatched `(allocator_id, epoch)` snapshots
+  (`err_snapshot_mismatch`), rejects cumulative counter regressions or `i64`
+  live-gauge overflows (`err_counter_overflow`), and marks `availability ==
+  .unavailable` (with `counters_overflowed == true`) if cumulative counters
+  saturated on either endpoint.
+
+## 4. Pure-V Process Memory Telemetry (`rss.v`)
+
+Pure-V Linux `/proc/self/status` telemetry with zero new C headers, bounded
+`max_proc_status_bytes + 1` reads (without `os.stat`), zero-allocation parsing
+on the success path, and per-metric availability honesty.
+
+```v
+pub enum MemoryBackendKind {
+	unset
+	linux_proc_status
+	unsupported
+}
+
+pub struct ProcessMemorySnapshot {
+	// private valid bool
+pub:
+	backend        MemoryBackendKind
+	rss_avail      CounterAvailability
+	peak_rss_avail CounterAvailability
+	virtual_avail  CounterAvailability
+	rss_bytes      u64
+	peak_rss_bytes u64
+	virtual_bytes  u64
+}
+pub fn (s ProcessMemorySnapshot) is_valid() bool
+
+pub struct ProcessMemoryDelta {
+	// private valid bool
+pub:
+	backend            MemoryBackendKind
+	rss_avail          CounterAvailability
+	peak_rss_avail     CounterAvailability
+	virtual_avail      CounterAvailability
+	rss_delta          i64
+	peak_rss_delta     i64 // cumulative process-lifetime VmHWM; A/B comparisons require isolated processes
+	virtual_delta      i64
+	end_rss_bytes      u64
+	end_peak_rss_bytes u64
+	end_virtual_bytes  u64
+}
+pub fn (d ProcessMemoryDelta) is_valid() bool
+
+pub fn parse_linux_proc_status(raw string) !ProcessMemorySnapshot
+pub fn read_process_memory() ProcessMemorySnapshot
+pub fn diff_process_memory(start ProcessMemorySnapshot, end ProcessMemorySnapshot) !ProcessMemoryDelta
+```
+
+**Hard invariants:**
+- `parse_linux_proc_status` extracts `VmRSS:`, `VmHWM:`, and `VmSize:` using
+  `memory.checked_mul_u64(kib, 1024)` with zero heap allocations on the success
+  path. Duplicate fields fail with `err_duplicate_proc_field`, malformed lines
+  fail with `err_malformed_proc_status`, and KiB/byte overflows fail with
+  `err_proc_status_overflow`. Absent individual metrics set `.unavailable` on
+  that metric alone (missing data != 0).
+- `read_process_memory` reads `/proc/self/status` on Linux into a fixed
+  `max_proc_status_bytes + 1` buffer so exact-`M` EOF is distinguished from
+  `M + 1` truncation; truncated or unreadable payloads return `.unavailable`
+  across all metrics (never partial data). On non-Linux hosts, it returns
+  `backend: .unsupported` with all metrics `.unsupported`.
+- `diff_process_memory` requires `start.is_valid()`, `end.is_valid()`, and
+  identical `backend` (`err_snapshot_mismatch`), computes checked signed `i64`
+  deltas (`err_counter_overflow` on overflow), preserves per-metric
+  unavailability, and documents that `peak_rss_delta` reflects cumulative
+  process-lifetime `VmHWM` (A/B comparisons of peak RSS require isolated
+  processes).

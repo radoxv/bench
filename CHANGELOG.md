@@ -4,6 +4,17 @@ All notable changes to `radoxv/bench` are documented in this file.
 
 ## [Unreleased]
 
+- **`bench.counters`:** add pure-V process memory telemetry (`counters/rss.v`:
+  `MemoryBackendKind`, `ProcessMemorySnapshot`, `ProcessMemoryDelta`,
+  `parse_linux_proc_status`, `read_process_memory`, `diff_process_memory`) with
+  bounded `M + 1` Linux `/proc/self/status` reads, per-metric availability, and
+  honest `.unsupported` reporting on non-Linux hosts.
+- **`bench.counters`:** add allocator-scoped telemetry bridge over
+  `memory.Allocator` (`AllocatorTelemetrySnapshot`, `AllocatorTelemetryDelta`,
+  `snapshot_allocator`, `diff_allocator`) tracking `allocator_id`, `epoch`,
+  cumulative payload/backing deltas, `peak_live_bytes`, and explicit
+  `.unavailable` handling on `counters_overflowed`.
+
 ## 0.1.1
 
 - Validate all six run policies before running, comparing, or persisting
