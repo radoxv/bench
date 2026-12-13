@@ -139,7 +139,7 @@ regression comparison, hardware/custom counters, and CRC32C baseline storage
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 48
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 61
 cases, all owner-approved). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 
