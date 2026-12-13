@@ -54,7 +54,7 @@ pub:
 	end_virtual_bytes  u64
 }
 
-type ProcStatusReadFn = fn (mut dst []u8, user_data voidptr) int
+pub type ProcStatusReadFn = fn (mut dst []u8, user_data voidptr) int
 
 // is_valid reports whether s was constructed by a valid reader or parser.
 pub fn (s ProcessMemorySnapshot) is_valid() bool {
@@ -222,8 +222,12 @@ fn os_file_read_chunk(mut dst []u8, user_data voidptr) int {
 	return n
 }
 
-fn read_proc_status_bounded(read_fn ProcStatusReadFn, user_data voidptr, max_bytes int) ProcessMemorySnapshot {
-	if max_bytes <= 0 {
+// read_proc_status_bounded reads a Linux /proc/*/status stream via read_fn into a fixed
+// (max_bytes + 1) buffer without os.stat so exact-M EOF is distinguished from M+1 truncation.
+// Nil reader, invalid cap, I/O failure, truncation (> max_bytes), or parse error fail closed
+// with all metrics marked .unavailable (never partial data).
+pub fn read_proc_status_bounded(read_fn ProcStatusReadFn, user_data voidptr, max_bytes int) ProcessMemorySnapshot {
+	if read_fn == unsafe { nil } || max_bytes <= 0 || max_bytes > max_proc_status_bytes {
 		return unavailable_linux_proc_status_snapshot()
 	}
 	buf_len := max_bytes + 1

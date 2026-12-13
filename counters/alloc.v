@@ -354,7 +354,10 @@ pub fn (d AllocatorTelemetryDelta) is_valid() bool {
 	return d.valid && d.allocator_id != 0 && d.epoch != 0 && d.availability != .unset
 }
 
-fn allocator_snapshot_from_stats(st memory.AllocatorStats) !AllocatorTelemetrySnapshot {
+// allocator_snapshot_from_stats constructs a validated AllocatorTelemetrySnapshot from an
+// atomic memory.AllocatorStats value. Rejects uninitialized (allocator_id == 0 || epoch == 0)
+// and closed allocators; maps counters_overflowed == true to availability == .unavailable.
+pub fn allocator_snapshot_from_stats(st memory.AllocatorStats) !AllocatorTelemetrySnapshot {
 	if st.allocator_id == 0 || st.epoch == 0 {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized allocator')
 	}

@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "bench-counters"
-intent = "Verify bench.counters: width-aware 32-bit and 64-bit counter wraparound and reject_backward monotonicity, integer-time kernel multiplexing scaling and unscheduled (0,0)/(>0,0) unavailability, OpenPolicy require_all rollback and explicit unsupported honesty, closed/mismatched snapshot rejection, error-atomic AllocTracker epoch conservation, and separate BudgetGauge live deltas."
+intent = "Verify bench.counters: width-aware 32-bit and 64-bit counter wraparound and reject_backward monotonicity, integer-time kernel multiplexing scaling and unscheduled (0,0)/(>0,0) unavailability, OpenPolicy require_all rollback and explicit unsupported honesty, closed/mismatched snapshot rejection, error-atomic AllocTracker epoch conservation, separate BudgetGauge live deltas, pure-V Linux /proc/self/status parsing with M+1 truncation and checked process-memory deltas, and allocator-scoped memory.Allocator telemetry with error rollback and counters_overflowed unavailability."
 
 [use]
 profile = "bench-api@1"
@@ -144,8 +144,155 @@ then.int_output = 250
 then.int_secondary = -150
 then.bool_output = true
 
+[cases.proc-status-parse-valid-and-missing-unavailable]
+at = ["unit"]
+writes = []
+when.operation = "rss_parse_valid_partial"
+when.text_arg = "Name:\tbench\nVmSize:\t  12345 kB\nVmRSS:\t   2048 kB"
+then.ok = true
+then.error_code = ""
+then.status = "unavailable"
+then.int_output = 2097152
+then.int_secondary = 12641280
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.proc-status-parse-duplicate-field-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "rss_parse_duplicate"
+when.text_arg = "VmRSS:\t10 kB\nVmRSS:\t20 kB\n"
+then.ok = false
+then.error_code = "50114"
+then.category = "conflict"
+
+[cases.proc-status-parse-malformed-unit-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "rss_parse_malformed"
+when.text_arg = "VmRSS:\t10 MB\n"
+then.ok = false
+then.error_code = "50113"
+then.category = "invalid_input"
+
+[cases.proc-status-parse-kib-overflow-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "rss_parse_overflow"
+when.text_arg = "VmRSS:\t18014398509481984 kB\n"
+then.ok = false
+then.error_code = "50115"
+then.category = "invalid_input"
+
+[cases.proc-status-bounded-read-exact-m-succeeds-m-plus-1-unavailable]
+at = ["unit"]
+writes = ["state"]
+when.operation = "rss_bounded_m_vs_m_plus_1"
+when.text_arg = "VmSize:\t300 kB\nVmHWM:\t200 kB\nVmRSS:\t100 kB"
+when.int_arg = 7
+then.ok = true
+then.error_code = ""
+then.status = "unavailable"
+then.int_output = 102400
+then.int_secondary = 0
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.diff-process-memory-min-i64-and-unavailable-preserved]
+at = ["unit"]
+writes = []
+when.operation = "rss_diff_min_i64_and_unavailable"
+when.text_arg = "VmRSS:\t9007199254740992 kB\nVmSize:\t500 kB\n"
+when.text_secondary = "VmRSS:\t0 kB\nVmHWM:\t200 kB\nVmSize:\t600 kB\n"
+then.ok = true
+then.error_code = ""
+then.status = "unavailable"
+then.text_output = "-9223372036854775808"
+then.hex_output = "8000000000000000"
+then.int_secondary = 102400
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.diff-process-memory-signed-overflow-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "rss_diff_overflow"
+when.text_arg = "VmRSS:\t0 kB\n"
+when.text_secondary = "VmRSS:\t9007199254740992 kB\n"
+then.ok = false
+then.error_code = "50110"
+then.category = "invalid_input"
+
+[cases.diff-process-memory-invalid-snapshot-rejected]
+at = ["unit"]
+writes = []
+when.operation = "rss_diff_invalid_snapshot"
+then.ok = false
+then.error_code = "50111"
+then.category = "conflict"
+
+[cases.allocator-telemetry-snapshot-and-diff-tracks-alloc-and-release]
+at = ["unit"]
+writes = ["state"]
+when.operation = "allocator_telemetry_lifecycle"
+when.int_input = 128
+when.int_arg = 256
+then.ok = true
+then.error_code = ""
+then.status = "available"
+then.int_output = 384
+then.int_secondary = -128
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.allocator-telemetry-error-rollback-leaves-counters-unchanged]
+at = ["unit"]
+writes = ["state"]
+when.operation = "allocator_telemetry_rollback_zero_delta"
+when.int_input = 100
+when.int_arg = 64
+when.int_limit = 512
+then.ok = true
+then.error_code = ""
+then.status = "available"
+then.int_output = 0
+then.int_secondary = 100
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.allocator-telemetry-counters-overflowed-marks-unavailable]
+at = ["unit"]
+writes = []
+when.operation = "allocator_telemetry_overflow_propagates"
+when.int_input = 42
+when.int_arg = 10
+then.ok = true
+then.error_code = ""
+then.status = "unavailable"
+then.int_output = 0
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.allocator-telemetry-closed-snapshot-fails-closed]
+at = ["unit"]
+writes = ["state"]
+when.operation = "allocator_snapshot_closed"
+then.ok = false
+then.error_code = "50103"
+then.category = "closed"
+
+[cases.allocator-telemetry-regression-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "allocator_diff_regression"
+when.int_input = 10
+when.int_arg = 9
+then.ok = false
+then.error_code = "50110"
+then.category = "invalid_input"
+
 [approval]
-behavior_ref = "dr2b:e77c0e9e9c80"
+behavior_ref = "dr2b:7cbf9120890d"
 assurance_ref = "dr2a:c7878d18d018"
 by = "Lukasz Radkiewicz"
-at = 2026-12-11T15:54:55Z
+at = 2026-12-13T20:01:24Z

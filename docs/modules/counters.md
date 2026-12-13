@@ -284,6 +284,7 @@ pub fn (s AllocatorTelemetrySnapshot) is_valid() bool
 pub struct AllocatorTelemetryDelta { /* private valid bool + is_valid() */ }
 pub fn (d AllocatorTelemetryDelta) is_valid() bool
 
+pub fn allocator_snapshot_from_stats(st memory.AllocatorStats) !AllocatorTelemetrySnapshot
 pub fn snapshot_allocator(a &memory.Allocator) !AllocatorTelemetrySnapshot
 pub fn diff_allocator(start AllocatorTelemetrySnapshot, end AllocatorTelemetrySnapshot) !AllocatorTelemetryDelta
 ```
@@ -354,7 +355,10 @@ pub:
 }
 pub fn (d ProcessMemoryDelta) is_valid() bool
 
+pub type ProcStatusReadFn = fn (mut dst []u8, user_data voidptr) int
+
 pub fn parse_linux_proc_status(raw string) !ProcessMemorySnapshot
+pub fn read_proc_status_bounded(read_fn ProcStatusReadFn, user_data voidptr, max_bytes int) ProcessMemorySnapshot
 pub fn read_process_memory() ProcessMemorySnapshot
 pub fn diff_process_memory(start ProcessMemorySnapshot, end ProcessMemorySnapshot) !ProcessMemoryDelta
 ```

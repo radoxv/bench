@@ -225,6 +225,15 @@ fn test_read_proc_status_bounded_m_minus_1_m_m_plus_1_and_short_reads() {
 	assert s_err.rss_avail == .unavailable
 	assert s_err.peak_rss_avail == .unavailable
 	assert s_err.virtual_avail == .unavailable
+
+	// Nil reader or cap > max_proc_status_bytes -> fail closed as .unavailable
+	s_nil := read_proc_status_bounded(unsafe { nil }, unsafe { nil }, 64)
+	assert s_nil.is_valid() && s_nil.rss_avail == .unavailable
+	mut r_over_cap := MockStatusReader{
+		data: payload
+	}
+	s_over_cap := read_proc_status_bounded(mock_status_read, voidptr(&r_over_cap), max_proc_status_bytes + 1)
+	assert s_over_cap.is_valid() && s_over_cap.rss_avail == .unavailable
 }
 
 fn test_read_process_memory_host_and_diff_validation() {
