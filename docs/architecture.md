@@ -62,7 +62,7 @@ radoxv/bench (compiled runtime import closure):
                                base.{clock,context,errors,realtime},
                                check, check.numerics,
                                kernels.{,cpu,stats,units}, memory, vlib:{math,time}
-  Layer 0:  bench.counters ──► base.{errors,resources}, memory, vlib:{sync.stdatomic}
+  Layer 0:  bench.counters ──► base.{errors,resources}, memory, vlib:{os,sync.stdatomic}
             bench.analysis ──► base.errors, check, check.numerics,
                                kernels.{,random,stats,units}, memory, vlib:{math}
 
