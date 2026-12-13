@@ -1,9 +1,11 @@
-// Explicit opt-in allocation accounting (without global malloc hooking)
-// and live reservation gauges over base.resources.Budget.
+// Explicit opt-in allocation accounting (without global malloc hooking),
+// allocator-scoped telemetry over memory.Allocator, and live reservation
+// gauges over base.resources.Budget.
 module counters
 
 import base.errors
 import base.resources
+import memory
 import sync.stdatomic
 
 struct AllocTrackerIdCounter {
@@ -288,5 +290,168 @@ pub fn diff_budget_gauge(start BudgetGaugeSnapshot, end BudgetGaugeSnapshot) !Bu
 		net_delta:     net
 		unit_is_bytes: start.unit_is_bytes
 		valid:         true
+	}
+}
+
+// AllocatorTelemetrySnapshot captures a single-lock atomic telemetry snapshot from a
+// memory.Allocator. Distinct from manual AllocSnapshot and live-only BudgetGaugeSnapshot.
+// Coverage is strictly allocator-scoped: it tracks only allocations issued through that
+// memory.Allocator and does not observe direct memory.Buffer[T], memory.AlignedBuffer[T],
+// or vcalloc allocations.
+pub struct AllocatorTelemetrySnapshot {
+	valid bool
+pub:
+	availability                  CounterAvailability
+	allocator_id                  u64
+	epoch                         u64
+	live_bytes                    u64
+	reserved_bytes                u64
+	live_allocations              u64
+	total_allocations             u64
+	total_frees                   u64
+	total_payload_bytes_allocated u64
+	total_payload_bytes_freed     u64
+	total_backing_bytes_allocated u64
+	total_backing_bytes_freed     u64
+	peak_live_bytes               u64
+	counters_overflowed           bool
+}
+
+// AllocatorTelemetryDelta captures checked deltas between two AllocatorTelemetrySnapshots
+// from the same memory.Allocator and epoch. Coverage is strictly allocator-scoped (does not
+// observe direct memory.Buffer[T], memory.AlignedBuffer[T], or vcalloc allocations).
+// When cumulative counters saturated (counters_overflowed), availability is .unavailable
+// rather than fabricating truncated or zero deltas.
+pub struct AllocatorTelemetryDelta {
+	valid bool
+pub:
+	availability                  CounterAvailability
+	allocator_id                  u64
+	epoch                         u64
+	allocs_delta                  u64
+	frees_delta                   u64
+	payload_bytes_allocated_delta u64
+	payload_bytes_freed_delta     u64
+	backing_bytes_allocated_delta u64
+	backing_bytes_freed_delta     u64
+	net_live_bytes_delta          i64
+	net_reserved_bytes_delta      i64
+	net_live_allocations_delta    i64
+	end_live_bytes                u64
+	end_reserved_bytes            u64
+	end_live_allocations          u64
+	lifetime_peak_live_bytes      u64
+	counters_overflowed           bool
+}
+
+// is_valid reports whether s was constructed from a valid memory.Allocator snapshot.
+pub fn (s AllocatorTelemetrySnapshot) is_valid() bool {
+	return s.valid && s.allocator_id != 0 && s.epoch != 0 && s.availability != .unset
+}
+
+// is_valid reports whether d was constructed by diff_allocator.
+pub fn (d AllocatorTelemetryDelta) is_valid() bool {
+	return d.valid && d.allocator_id != 0 && d.epoch != 0 && d.availability != .unset
+}
+
+fn allocator_snapshot_from_stats(st memory.AllocatorStats) !AllocatorTelemetrySnapshot {
+	if st.allocator_id == 0 || st.epoch == 0 {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized allocator')
+	}
+	if st.closed {
+		return errors.new_literal(err_closed, .closed, 'allocator is closed')
+	}
+	avail := if st.counters_overflowed {
+		CounterAvailability.unavailable
+	} else {
+		CounterAvailability.available
+	}
+	return AllocatorTelemetrySnapshot{
+		valid:                         true
+		availability:                  avail
+		allocator_id:                  st.allocator_id
+		epoch:                         st.epoch
+		live_bytes:                    st.live_bytes
+		reserved_bytes:                st.reserved_bytes
+		live_allocations:              st.live_allocations
+		total_allocations:             st.total_allocations
+		total_frees:                   st.total_frees
+		total_payload_bytes_allocated: st.total_payload_bytes_allocated
+		total_payload_bytes_freed:     st.total_payload_bytes_freed
+		total_backing_bytes_allocated: st.total_backing_bytes_allocated
+		total_backing_bytes_freed:     st.total_backing_bytes_freed
+		peak_live_bytes:               st.peak_live_bytes
+		counters_overflowed:           st.counters_overflowed
+	}
+}
+
+// snapshot_allocator captures an atomic telemetry snapshot from a using a.stats().
+// Coverage is allocator-scoped (does not observe direct memory.Buffer[T] or vcalloc calls).
+// Rejects nil/uninitialized (err_uninitialized) and closed (err_closed) allocators.
+pub fn snapshot_allocator(a &memory.Allocator) !AllocatorTelemetrySnapshot {
+	if a == unsafe { nil } {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized allocator')
+	}
+	return allocator_snapshot_from_stats(a.stats())
+}
+
+// diff_allocator computes checked deltas between two AllocatorTelemetrySnapshots from the
+// same memory.Allocator and epoch. Coverage is allocator-scoped (does not observe direct
+// memory.Buffer[T] or vcalloc calls). Rejects invalid/mismatched snapshots (err_snapshot_mismatch),
+// cumulative counter regressions (err_counter_overflow), and i64 live-gauge overflows
+// (err_counter_overflow). If counters_overflowed is set on either endpoint, returns a valid
+// delta with availability == .unavailable and counters_overflowed == true (missing != 0).
+pub fn diff_allocator(start AllocatorTelemetrySnapshot, end AllocatorTelemetrySnapshot) !AllocatorTelemetryDelta {
+	if !start.is_valid() || !end.is_valid() {
+		return errors.new_literal(err_snapshot_mismatch, .conflict, 'invalid allocator telemetry snapshot')
+	}
+	if start.allocator_id != end.allocator_id || start.epoch != end.epoch {
+		return errors.new_literal(err_snapshot_mismatch, .conflict, 'allocator telemetry snapshot id or epoch mismatch')
+	}
+	if end.total_allocations < start.total_allocations || end.total_frees < start.total_frees
+		|| end.total_payload_bytes_allocated < start.total_payload_bytes_allocated
+		|| end.total_payload_bytes_freed < start.total_payload_bytes_freed
+		|| end.total_backing_bytes_allocated < start.total_backing_bytes_allocated
+		|| end.total_backing_bytes_freed < start.total_backing_bytes_freed
+		|| end.peak_live_bytes < start.peak_live_bytes {
+		return errors.new_literal(err_counter_overflow, .invalid_input, 'allocator telemetry cumulative counter regression')
+	}
+	overflowed := start.counters_overflowed || end.counters_overflowed
+	if overflowed || start.availability != .available || end.availability != .available {
+		avail := if overflowed {
+			CounterAvailability.unavailable
+		} else {
+			combine_memory_unavailability(start.availability, end.availability)
+		}
+		return AllocatorTelemetryDelta{
+			valid:               true
+			availability:        avail
+			allocator_id:        start.allocator_id
+			epoch:               start.epoch
+			counters_overflowed: overflowed
+		}
+	}
+	net_live := checked_signed_u64_delta(start.live_bytes, end.live_bytes)!
+	net_reserved := checked_signed_u64_delta(start.reserved_bytes, end.reserved_bytes)!
+	net_live_allocs := checked_signed_u64_delta(start.live_allocations, end.live_allocations)!
+	return AllocatorTelemetryDelta{
+		valid:                         true
+		availability:                  .available
+		allocator_id:                  start.allocator_id
+		epoch:                         start.epoch
+		allocs_delta:                  end.total_allocations - start.total_allocations
+		frees_delta:                   end.total_frees - start.total_frees
+		payload_bytes_allocated_delta: end.total_payload_bytes_allocated - start.total_payload_bytes_allocated
+		payload_bytes_freed_delta:     end.total_payload_bytes_freed - start.total_payload_bytes_freed
+		backing_bytes_allocated_delta: end.total_backing_bytes_allocated - start.total_backing_bytes_allocated
+		backing_bytes_freed_delta:     end.total_backing_bytes_freed - start.total_backing_bytes_freed
+		net_live_bytes_delta:          net_live
+		net_reserved_bytes_delta:      net_reserved
+		net_live_allocations_delta:    net_live_allocs
+		end_live_bytes:                end.live_bytes
+		end_reserved_bytes:            end.reserved_bytes
+		end_live_allocations:          end.live_allocations
+		lifetime_peak_live_bytes:      end.peak_live_bytes
+		counters_overflowed:           false
 	}
 }
