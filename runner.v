@@ -4,6 +4,7 @@ import base.context
 import base.errors
 import bench.analysis
 import bench.counters
+import check
 import math
 import memory
 
@@ -606,6 +607,127 @@ fn check_required_counters(delta counters.CounterDelta) ! {
 	}
 }
 
+struct QualityAccumulator {
+mut:
+	any_checked     bool
+	any_failed      bool
+	all_checked     bool = true
+	all_have_digest bool = true
+	common_digest   u64
+	all_have_score  bool = true
+	score_sum       f64
+}
+
+fn (mut qa QualityAccumulator) record(q QualityObservation, index int) {
+	if q.checked {
+		qa.any_checked = true
+		if !q.passed {
+			qa.any_failed = true
+		}
+	} else {
+		qa.all_checked = false
+	}
+	if !q.has_digest {
+		qa.all_have_digest = false
+	} else if index == 0 {
+		qa.common_digest = q.output_digest
+	} else if q.output_digest != qa.common_digest {
+		qa.all_have_digest = false
+	}
+	if !q.has_score {
+		qa.all_have_score = false
+	} else {
+		qa.score_sum += q.score
+	}
+}
+
+fn (qa QualityAccumulator) finish(sample_count int) !QualityObservation {
+	mut agg_score := 0.0
+	if qa.all_have_score {
+		agg_score = qa.score_sum / f64(sample_count)
+		if !math.is_finite(agg_score) {
+			return errors.new_literal(err_overflow, .invalid_input, 'aggregated quality score overflow')
+		}
+	}
+	agg_checked := (qa.any_checked && qa.any_failed) || qa.all_checked
+	agg_passed := !qa.any_failed && qa.all_checked
+	return QualityObservation{
+		checked:       agg_checked
+		passed:        agg_passed
+		output_digest: if qa.all_have_digest { qa.common_digest } else { u64(0) }
+		has_digest:    qa.all_have_digest
+		score:         agg_score
+		has_score:     qa.all_have_score
+	}
+}
+
+fn add_u64_checked(a u64, b u64) !u64 {
+	if b > max_u64 - a {
+		return errors.new_literal(err_overflow, .invalid_input, 'u64 addition overflow')
+	}
+	return a + b
+}
+
+fn run_warmup_once(c Case, cfg RunConfig, run_start_ns u64, last_clock_ns u64) !(u64, u64, u64) {
+	mut cur_last := last_clock_ns
+	mut sink := u64(0)
+	mut executed := u64(0)
+	if cfg.warmup_policy == .fixed_iters {
+		wres := exec_batch(c, cfg.clock, cfg.warmup_iters, .disabled, cur_last)!
+		cur_last = wres.last_clock_ns
+		sink ^= wres.sink
+		executed = cfg.warmup_iters
+	} else if cfg.warmup_policy == .fixed_duration_ns {
+		mut w_iters := u64(1)
+		mut w_elapsed := u64(0)
+		for executed < cfg.warmup_max_iters {
+			_, cur_last = check_run_budget(cfg.clock, run_start_ns, cur_last, cfg.max_total_duration_ns)!
+			rem := cfg.warmup_max_iters - executed
+			batch := if w_iters < rem { w_iters } else { rem }
+			wres := exec_batch(c, cfg.clock, batch, .disabled, cur_last)!
+			cur_last = wres.last_clock_ns
+			sink ^= wres.sink
+			executed += batch
+			if wres.elapsed_ns > max_u64 - w_elapsed {
+				w_elapsed = max_u64
+			} else {
+				w_elapsed += wres.elapsed_ns
+			}
+			if w_elapsed >= cfg.warmup_duration_ns {
+				break
+			}
+			w_iters = if w_iters > max_u64 / 2 { max_u64 } else { w_iters * 2 }
+		}
+	}
+	return executed, cur_last, sink
+}
+
+fn calibrate_iters_for_case(c Case, cfg RunConfig, run_start_ns u64, last_clock_ns u64) !(u64, u64, u64) {
+	mut cur_last := last_clock_ns
+	mut sink := u64(0)
+	mut calibrated_iters := cfg.iters_per_sample
+	if cfg.batch_policy == .target_sample_ns {
+		mut cur_iters := cfg.min_iters_per_sample
+		for step := 0; step < 64; step++ {
+			_, cur_last = check_run_budget(cfg.clock, run_start_ns, cur_last, cfg.max_total_duration_ns)!
+			bres := exec_batch(c, cfg.clock, cur_iters, .disabled, cur_last)!
+			cur_last = bres.last_clock_ns
+			sink ^= bres.sink
+			if bres.elapsed_ns >= cfg.target_sample_ns || cur_iters >= cfg.max_iters_per_sample {
+				calibrated_iters = cur_iters
+				break
+			}
+			if cur_iters > cfg.max_iters_per_sample / 2 {
+				cur_iters = cfg.max_iters_per_sample
+			} else {
+				cur_iters *= 2
+			}
+			calibrated_iters = cur_iters
+		}
+	}
+	return calibrated_iters, cur_last, sink
+}
+
 // run executes c according to cfg and returns a single-owner RunReport.
 pub fn run(c Case, cfg RunConfig) !RunReport {
 	protocol := validate_run_config(c, cfg)!
@@ -673,71 +795,21 @@ pub fn run(c Case, cfg RunConfig) !RunReport {
 	_, last_clock_ns = check_run_budget(cfg.clock, run_start_ns, last_clock_ns, cfg.max_total_duration_ns)!
 
 	mut total_sink := u64(0)
-	mut warmup_iters_executed := u64(0)
-
-	if cfg.warmup_policy == .fixed_iters {
-		wres := exec_batch(c, cfg.clock, cfg.warmup_iters, .disabled, last_clock_ns)!
-		last_clock_ns = wres.last_clock_ns
-		total_sink ^= wres.sink
-		warmup_iters_executed = cfg.warmup_iters
-	} else if cfg.warmup_policy == .fixed_duration_ns {
-		mut w_iters := u64(1)
-		mut w_elapsed := u64(0)
-		for warmup_iters_executed < cfg.warmup_max_iters {
-			_, last_clock_ns = check_run_budget(cfg.clock, run_start_ns, last_clock_ns,
-				cfg.max_total_duration_ns)!
-			rem := cfg.warmup_max_iters - warmup_iters_executed
-			batch := if w_iters < rem { w_iters } else { rem }
-			wres := exec_batch(c, cfg.clock, batch, .disabled, last_clock_ns)!
-			last_clock_ns = wres.last_clock_ns
-			total_sink ^= wres.sink
-			warmup_iters_executed += batch
-			if wres.elapsed_ns > max_u64 - w_elapsed {
-				w_elapsed = max_u64
-			} else {
-				w_elapsed += wres.elapsed_ns
-			}
-			if w_elapsed >= cfg.warmup_duration_ns {
-				break
-			}
-			w_iters = if w_iters > max_u64 / 2 { max_u64 } else { w_iters * 2 }
-		}
-	}
+	warmup_iters_executed, after_w_last, w_sink := run_warmup_once(c, cfg, run_start_ns,
+		last_clock_ns)!
+	last_clock_ns = after_w_last
+	total_sink ^= w_sink
 
 	_, last_clock_ns = check_run_budget(cfg.clock, run_start_ns, last_clock_ns, cfg.max_total_duration_ns)!
 
-	mut calibrated_iters := cfg.iters_per_sample
-	if cfg.batch_policy == .target_sample_ns {
-		mut cur_iters := cfg.min_iters_per_sample
-		for step := 0; step < 64; step++ {
-			_, last_clock_ns = check_run_budget(cfg.clock, run_start_ns, last_clock_ns,
-				cfg.max_total_duration_ns)!
-			bres := exec_batch(c, cfg.clock, cur_iters, .disabled, last_clock_ns)!
-			last_clock_ns = bres.last_clock_ns
-			total_sink ^= bres.sink
-			if bres.elapsed_ns >= cfg.target_sample_ns || cur_iters >= cfg.max_iters_per_sample {
-				calibrated_iters = cur_iters
-				break
-			}
-			if cur_iters > cfg.max_iters_per_sample / 2 {
-				cur_iters = cfg.max_iters_per_sample
-			} else {
-				cur_iters *= 2
-			}
-			calibrated_iters = cur_iters
-		}
-	}
+	calibrated_iters, after_c_last, c_sink := calibrate_iters_for_case(c, cfg, run_start_ns,
+		last_clock_ns)!
+	last_clock_ns = after_c_last
+	total_sink ^= c_sink
 
 	mut cs_ptr := unsafe { cfg.counter_set }
 	mut tr_ptr := unsafe { cfg.alloc_tracker }
-
-	mut any_checked := false
-	mut any_failed := false
-	mut all_checked := true
-	mut all_have_digest := true
-	mut common_digest := u64(0)
-	mut all_have_score := true
-	mut score_sum := 0.0
+	mut qa := QualityAccumulator{}
 
 	for i := 0; i < cfg.sample_count; i++ {
 		_, last_clock_ns = check_run_budget(cfg.clock, run_start_ns, last_clock_ns,
@@ -756,10 +828,9 @@ pub fn run(c Case, cfg RunConfig) !RunReport {
 		last_clock_ns = res.last_clock_ns
 		total_sink ^= res.sink
 
-		mut c_delta := counters.empty_delta()
 		if has_counters {
 			c_end := cs_ptr.read()!
-			c_delta = counters.diff(c_start, c_end)!
+			c_delta := counters.diff(c_start, c_end)!
 			if cfg.counter_policy == .attach_required {
 				check_required_counters(c_delta)!
 			}
@@ -798,27 +869,7 @@ pub fn run(c Case, cfg RunConfig) !RunReport {
 			alloc_buf[i] = s.alloc_bytes_per_op()!
 		}
 		samples_data << s
-
-		if res.quality.checked {
-			any_checked = true
-			if !res.quality.passed {
-				any_failed = true
-			}
-		} else {
-			all_checked = false
-		}
-		if !res.quality.has_digest {
-			all_have_digest = false
-		} else if i == 0 {
-			common_digest = res.quality.output_digest
-		} else if res.quality.output_digest != common_digest {
-			all_have_digest = false
-		}
-		if !res.quality.has_score {
-			all_have_score = false
-		} else {
-			score_sum += res.quality.score
-		}
+		qa.record(res.quality, i)
 	}
 
 	total_elapsed_ns, _ := check_run_budget(cfg.clock, run_start_ns, last_clock_ns,
@@ -851,25 +902,7 @@ pub fn run(c Case, cfg RunConfig) !RunReport {
 		analysis.DistributionSummary{}
 	}
 
-	mut agg_score := 0.0
-	mut agg_has_score := all_have_score
-	if agg_has_score {
-		agg_score = score_sum / f64(cfg.sample_count)
-		if !math.is_finite(agg_score) {
-			return errors.new_literal(err_overflow, .invalid_input, 'aggregated quality score overflow')
-		}
-	}
-
-	agg_checked := (any_checked && any_failed) || all_checked
-	agg_passed := !any_failed && all_checked
-	agg_quality := QualityObservation{
-		checked:       agg_checked
-		passed:        agg_passed
-		output_digest: if all_have_digest { common_digest } else { u64(0) }
-		has_digest:    all_have_digest
-		score:         agg_score
-		has_score:     agg_has_score
-	}
+	agg_quality := qa.finish(cfg.sample_count)!
 
 	ok = true
 	return RunReport{
@@ -891,6 +924,671 @@ pub fn run(c Case, cfg RunConfig) !RunReport {
 		samples_data:                samples_data
 		counter_deltas:              counter_deltas
 	}
+}
+
+pub enum PairedOrderPolicy {
+	unset
+	balanced_randomized
+	independent_coin
+}
+
+pub enum PairedBlockOrder {
+	unset
+	ab
+	ba
+}
+
+pub enum PairedWarmupScope {
+	unset
+	disabled
+	once_before_blocks
+	per_block
+}
+
+pub struct PairedRunConfig {
+pub:
+	corpus_id    string
+	seed         check.Seed
+	order_policy PairedOrderPolicy
+	warmup_scope PairedWarmupScope
+	env_policy   EnvCompatibilityPolicy
+	run_config   RunConfig
+}
+
+pub struct PairedBlockRecord {
+pub:
+	block_index             int
+	order                   PairedBlockOrder
+	corpus_id               Label
+	baseline_variant        Label
+	candidate_variant       Label
+	first_variant           Label
+	second_variant          Label
+	baseline_exec_position  int
+	candidate_exec_position int
+	baseline_sample         Sample
+	candidate_sample        Sample
+	valid                   bool
+}
+
+pub struct PairedRunReport {
+pub:
+	corpus_id                       Label
+	seed                            check.Seed
+	order_policy                    PairedOrderPolicy
+	warmup_scope                    PairedWarmupScope
+	env_compat                      EnvCompatibilityReport
+	baseline_name                   Label
+	candidate_name                  Label
+	baseline_env                    Environment
+	candidate_env                   Environment
+	baseline_unit                   FunctionalUnit
+	candidate_unit                  FunctionalUnit
+	protocol                        RunProtocol
+	ab_block_count                  int
+	ba_block_count                  int
+	baseline_warmup_iters_executed  u64
+	candidate_warmup_iters_executed u64
+	baseline_calibrated_iters       u64
+	candidate_calibrated_iters      u64
+	overhead_per_sample_ns          u64
+	has_overhead                    bool
+	total_elapsed_ns                u64
+	baseline_ns_per_op_summary      analysis.DistributionSummary
+	candidate_ns_per_op_summary     analysis.DistributionSummary
+	baseline_alloc_bytes_summary    analysis.DistributionSummary
+	candidate_alloc_bytes_summary   analysis.DistributionSummary
+	baseline_quality                QualityObservation
+	candidate_quality               QualityObservation
+	work_sink                       u64
+	has_counters                    bool
+	valid                           bool
+mut:
+	blocks_data              []PairedBlockRecord
+	baseline_counter_deltas  []counters.CounterDelta
+	candidate_counter_deltas []counters.CounterDelta
+}
+
+fn validate_paired_run_config(baseline Case, candidate Case, cfg PairedRunConfig) !(Label, RunProtocol, EnvCompatibilityReport) {
+	corpus_lbl := new_label(cfg.corpus_id) or {
+		errors.destroy_error(err)
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid corpus_id')
+	}
+	if !cfg.seed.is_valid() {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'paired run requires valid check.Seed')
+	}
+	if cfg.order_policy !in [.balanced_randomized, .independent_coin] {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid paired order_policy')
+	}
+	if cfg.warmup_scope !in [.disabled, .once_before_blocks, .per_block] {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid paired warmup_scope')
+	}
+	if cfg.env_policy == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unset env_policy')
+	}
+	if cfg.env_policy == .allow_cross_machine {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'paired run requires same-host env_policy (strict_identical or same_arch_and_config)')
+	}
+
+	protocol := validate_run_config(baseline, cfg.run_config)!
+	_ = validate_run_config(candidate, cfg.run_config)!
+
+	if cfg.warmup_scope == .disabled && cfg.run_config.warmup_policy != .disabled {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'warmup_scope .disabled requires warmup_policy .disabled')
+	}
+	if cfg.warmup_scope != .disabled && cfg.run_config.warmup_policy == .disabled {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'active warmup_scope requires non-disabled warmup_policy')
+	}
+
+	block_count := cfg.run_config.sample_count
+	if block_count < 2 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'paired run requires sample_count >= 2')
+	}
+	if cfg.order_policy == .balanced_randomized && (block_count % 2) != 0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'balanced_randomized requires even sample_count >= 2')
+	}
+	if !memory.check_array_metadata_cap(block_count, u64(sizeof(PairedBlockRecord))) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'block_count exceeds array capacity')
+	}
+
+	env_compat := check_environment_compatibility(baseline.env_val, candidate.env_val,
+		cfg.env_policy)!
+	if !env_compat.compatible {
+		return errors.new_literal(err_environment_mismatch, .conflict, 'paired cases have incompatible environments')
+	}
+	if !baseline.unit_val.compatible_with(candidate.unit_val) {
+		return errors.new_literal(err_unit_mismatch, .conflict, 'paired cases have incompatible functional units')
+	}
+
+	return corpus_lbl, protocol, env_compat
+}
+
+// run_paired executes baseline and candidate in deterministic randomized AB/BA paired blocks,
+// recording block index, execution order, corpus/variant identity, and separating warmup from measurement.
+pub fn run_paired(baseline Case, candidate Case, cfg PairedRunConfig) !PairedRunReport {
+	corpus_lbl, protocol, env_compat := validate_paired_run_config(baseline, candidate,
+		cfg)!
+	rcfg := cfg.run_config
+	block_count := rcfg.sample_count
+	has_counters := rcfg.counter_policy == .attach_optional
+		|| rcfg.counter_policy == .attach_required
+	has_alloc := rcfg.alloc_policy == .attach_tracker
+
+	mut orders := []PairedBlockOrder{len: block_count, cap: block_count}
+	defer {
+		unsafe { orders.free() }
+	}
+	mut rng := cfg.seed.rng()!
+	mut ab_count := 0
+	mut ba_count := 0
+	if cfg.order_policy == .balanced_randomized {
+		half := block_count / 2
+		for i := 0; i < half; i++ {
+			orders[i] = .ab
+		}
+		for i := half; i < block_count; i++ {
+			orders[i] = .ba
+		}
+		for i := block_count - 1; i > 0; i-- {
+			j := int(rng.next_u64_bounded(u64(i + 1))!)
+			tmp := orders[i]
+			orders[i] = orders[j]
+			orders[j] = tmp
+		}
+		ab_count = half
+		ba_count = half
+	} else {
+		for i := 0; i < block_count; i++ {
+			coin := rng.next_u64_bounded(u64(2))!
+			if coin == 0 {
+				orders[i] = .ab
+				ab_count++
+			} else {
+				orders[i] = .ba
+				ba_count++
+			}
+		}
+	}
+
+	mut blocks_data := []PairedBlockRecord{cap: block_count}
+	mut base_counter_deltas := if has_counters {
+		[]counters.CounterDelta{cap: block_count}
+	} else {
+		[]counters.CounterDelta{}
+	}
+	mut cand_counter_deltas := if has_counters {
+		[]counters.CounterDelta{cap: block_count}
+	} else {
+		[]counters.CounterDelta{}
+	}
+	mut ok := false
+	defer {
+		if !ok {
+			unsafe {
+				blocks_data.free()
+				base_counter_deltas.free()
+				cand_counter_deltas.free()
+			}
+		}
+	}
+
+	mut base_ns_buf := []f64{len: block_count, cap: block_count}
+	defer {
+		unsafe { base_ns_buf.free() }
+	}
+	mut cand_ns_buf := []f64{len: block_count, cap: block_count}
+	defer {
+		unsafe { cand_ns_buf.free() }
+	}
+	mut base_alloc_buf := if has_alloc {
+		[]f64{len: block_count, cap: block_count}
+	} else {
+		[]f64{}
+	}
+	defer {
+		if base_alloc_buf.len > 0 {
+			unsafe { base_alloc_buf.free() }
+		}
+	}
+	mut cand_alloc_buf := if has_alloc {
+		[]f64{len: block_count, cap: block_count}
+	} else {
+		[]f64{}
+	}
+	defer {
+		if cand_alloc_buf.len > 0 {
+			unsafe { cand_alloc_buf.free() }
+		}
+	}
+	mut base_outlier_buf := []analysis.OutlierSeverity{len: block_count, cap: block_count}
+	defer {
+		unsafe { base_outlier_buf.free() }
+	}
+	mut cand_outlier_buf := []analysis.OutlierSeverity{len: block_count, cap: block_count}
+	defer {
+		unsafe { cand_outlier_buf.free() }
+	}
+
+	run_start_ns := rcfg.clock.now_ns()
+	mut last_clock_ns := run_start_ns
+
+	mut base_once_done := false
+	if baseline.hook_scope == .once_per_run && baseline.setup != unsafe { nil } {
+		call_setup(baseline)!
+		base_once_done = true
+	} else if baseline.hook_scope == .once_per_run {
+		base_once_done = true
+	}
+	defer {
+		if base_once_done && baseline.hook_scope == .once_per_run {
+			call_teardown(baseline)
+		}
+	}
+
+	mut cand_once_done := false
+	if candidate.hook_scope == .once_per_run && candidate.setup != unsafe { nil } {
+		call_setup(candidate)!
+		cand_once_done = true
+	} else if candidate.hook_scope == .once_per_run {
+		cand_once_done = true
+	}
+	defer {
+		if cand_once_done && candidate.hook_scope == .once_per_run {
+			call_teardown(candidate)
+		}
+	}
+
+	mut overhead_ns := u64(0)
+	has_overhead := rcfg.overhead_policy != .disabled
+	if has_overhead {
+		overhead_ns, last_clock_ns = calibrate_overhead(rcfg.clock, rcfg, last_clock_ns)!
+	}
+
+	_, last_clock_ns = check_run_budget(rcfg.clock, run_start_ns, last_clock_ns, rcfg.max_total_duration_ns)!
+
+	mut total_sink := u64(0)
+	mut base_warmup_iters := u64(0)
+	mut cand_warmup_iters := u64(0)
+
+	if cfg.warmup_scope == .once_before_blocks {
+		first_ord := orders[0]
+		for pos := 0; pos < 2; pos++ {
+			is_base := (first_ord == .ab && pos == 0) || (first_ord == .ba && pos == 1)
+			target := if is_base { baseline } else { candidate }
+			w_exec, next_last, w_sink := run_warmup_once(target, rcfg, run_start_ns, last_clock_ns)!
+			last_clock_ns = next_last
+			total_sink ^= w_sink
+			if is_base {
+				base_warmup_iters = add_u64_checked(base_warmup_iters, w_exec)!
+			} else {
+				cand_warmup_iters = add_u64_checked(cand_warmup_iters, w_exec)!
+			}
+			_, last_clock_ns = check_run_budget(rcfg.clock, run_start_ns, last_clock_ns,
+				rcfg.max_total_duration_ns)!
+		}
+	}
+
+	mut base_cal_iters := rcfg.iters_per_sample
+	mut cand_cal_iters := rcfg.iters_per_sample
+	if rcfg.batch_policy == .target_sample_ns {
+		first_ord := orders[0]
+		for pos := 0; pos < 2; pos++ {
+			is_base := (first_ord == .ab && pos == 0) || (first_ord == .ba && pos == 1)
+			target := if is_base { baseline } else { candidate }
+			cal, next_last, c_sink := calibrate_iters_for_case(target, rcfg, run_start_ns,
+				last_clock_ns)!
+			last_clock_ns = next_last
+			total_sink ^= c_sink
+			if is_base {
+				base_cal_iters = cal
+			} else {
+				cand_cal_iters = cal
+			}
+		}
+	}
+
+	mut cs_ptr := unsafe { rcfg.counter_set }
+	mut tr_ptr := unsafe { rcfg.alloc_tracker }
+	mut base_qa := QualityAccumulator{}
+	mut cand_qa := QualityAccumulator{}
+
+	for i := 0; i < block_count; i++ {
+		_, last_clock_ns = check_run_budget(rcfg.clock, run_start_ns, last_clock_ns,
+			rcfg.max_total_duration_ns)!
+
+		ord := orders[i]
+		mut base_sample := Sample{}
+		mut cand_sample := Sample{}
+
+		for pos := 0; pos < 2; pos++ {
+			_, last_clock_ns = check_run_budget(rcfg.clock, run_start_ns, last_clock_ns,
+				rcfg.max_total_duration_ns)!
+			is_base := (ord == .ab && pos == 0) || (ord == .ba && pos == 1)
+			target := if is_base { baseline } else { candidate }
+			target_iters := if is_base { base_cal_iters } else { cand_cal_iters }
+
+			if cfg.warmup_scope == .per_block {
+				w_exec, next_last, w_sink := run_warmup_once(target, rcfg, run_start_ns,
+					last_clock_ns)!
+				last_clock_ns = next_last
+				total_sink ^= w_sink
+				if is_base {
+					base_warmup_iters = add_u64_checked(base_warmup_iters, w_exec)!
+				} else {
+					cand_warmup_iters = add_u64_checked(cand_warmup_iters, w_exec)!
+				}
+				_, last_clock_ns = check_run_budget(rcfg.clock, run_start_ns, last_clock_ns,
+					rcfg.max_total_duration_ns)!
+			}
+
+			mut c_start := counters.CounterSnapshot{}
+			if has_counters {
+				c_start = cs_ptr.read()!
+			}
+			mut a_start := counters.unavailable_alloc_snapshot()
+			if has_alloc {
+				a_start = tr_ptr.snapshot()!
+			}
+
+			res := exec_batch(target, rcfg.clock, target_iters, rcfg.quality_policy, last_clock_ns)!
+			last_clock_ns = res.last_clock_ns
+			total_sink ^= res.sink
+
+			if has_counters {
+				c_end := cs_ptr.read()!
+				c_delta := counters.diff(c_start, c_end)!
+				if rcfg.counter_policy == .attach_required {
+					check_required_counters(c_delta)!
+				}
+				if is_base {
+					base_counter_deltas << c_delta
+				} else {
+					cand_counter_deltas << c_delta
+				}
+			}
+
+			mut a_delta := counters.unavailable_alloc_delta()
+			if has_alloc {
+				a_end := tr_ptr.snapshot()!
+				a_delta = counters.diff_alloc(a_start, a_end)!
+			}
+
+			effective_ns := if rcfg.overhead_policy == .subtract_clamped {
+				if res.elapsed_ns > overhead_ns { res.elapsed_ns - overhead_ns } else { u64(0) }
+			} else {
+				res.elapsed_ns
+			}
+
+			s := Sample{
+				sample_index:         i
+				iters:                target_iters
+				raw_elapsed_ns:       res.elapsed_ns
+				overhead_ns:          overhead_ns
+				has_overhead:         has_overhead
+				effective_elapsed_ns: effective_ns
+				ops_per_iter:         target.unit_val.ops
+				bytes_per_iter:       target.unit_val.bytes
+				has_bytes:            target.unit_val.has_bytes_val
+				alloc:                a_delta
+				quality:              res.quality
+				outlier:              .unclassified
+				valid:                true
+			}
+			ns_val := s.ns_per_op()!
+			if is_base {
+				base_ns_buf[i] = ns_val
+				if has_alloc {
+					base_alloc_buf[i] = s.alloc_bytes_per_op()!
+				}
+				base_sample = s
+				base_qa.record(res.quality, i)
+			} else {
+				cand_ns_buf[i] = ns_val
+				if has_alloc {
+					cand_alloc_buf[i] = s.alloc_bytes_per_op()!
+				}
+				cand_sample = s
+				cand_qa.record(res.quality, i)
+			}
+		}
+
+		blocks_data << PairedBlockRecord{
+			block_index:             i
+			order:                   ord
+			corpus_id:               corpus_lbl
+			baseline_variant:        baseline.name_lbl
+			candidate_variant:       candidate.name_lbl
+			first_variant:           if ord == .ab { baseline.name_lbl } else { candidate.name_lbl }
+			second_variant:          if ord == .ab { candidate.name_lbl } else { baseline.name_lbl }
+			baseline_exec_position:  if ord == .ab { 0 } else { 1 }
+			candidate_exec_position: if ord == .ab { 1 } else { 0 }
+			baseline_sample:         base_sample
+			candidate_sample:        cand_sample
+			valid:                   true
+		}
+	}
+
+	total_elapsed_ns, _ := check_run_budget(rcfg.clock, run_start_ns, last_clock_ns,
+		rcfg.max_total_duration_ns)!
+
+	base_ns_sum := analysis.summarize(base_ns_buf, rcfg.summary_config)!
+	cand_ns_sum := analysis.summarize(cand_ns_buf, rcfg.summary_config)!
+	analysis.classify_outliers_into(base_ns_buf, rcfg.summary_config, mut base_outlier_buf)!
+	analysis.classify_outliers_into(cand_ns_buf, rcfg.summary_config, mut cand_outlier_buf)!
+	for i := 0; i < block_count; i++ {
+		prev := blocks_data[i]
+		pb := prev.baseline_sample
+		pc := prev.candidate_sample
+		blocks_data[i] = PairedBlockRecord{
+			block_index:             prev.block_index
+			order:                   prev.order
+			corpus_id:               prev.corpus_id
+			baseline_variant:        prev.baseline_variant
+			candidate_variant:       prev.candidate_variant
+			first_variant:           prev.first_variant
+			second_variant:          prev.second_variant
+			baseline_exec_position:  prev.baseline_exec_position
+			candidate_exec_position: prev.candidate_exec_position
+			baseline_sample:         Sample{
+				sample_index:         pb.sample_index
+				iters:                pb.iters
+				raw_elapsed_ns:       pb.raw_elapsed_ns
+				overhead_ns:          pb.overhead_ns
+				has_overhead:         pb.has_overhead
+				effective_elapsed_ns: pb.effective_elapsed_ns
+				ops_per_iter:         pb.ops_per_iter
+				bytes_per_iter:       pb.bytes_per_iter
+				has_bytes:            pb.has_bytes
+				alloc:                pb.alloc
+				quality:              pb.quality
+				outlier:              base_outlier_buf[i]
+				valid:                pb.valid
+			}
+			candidate_sample:        Sample{
+				sample_index:         pc.sample_index
+				iters:                pc.iters
+				raw_elapsed_ns:       pc.raw_elapsed_ns
+				overhead_ns:          pc.overhead_ns
+				has_overhead:         pc.has_overhead
+				effective_elapsed_ns: pc.effective_elapsed_ns
+				ops_per_iter:         pc.ops_per_iter
+				bytes_per_iter:       pc.bytes_per_iter
+				has_bytes:            pc.has_bytes
+				alloc:                pc.alloc
+				quality:              pc.quality
+				outlier:              cand_outlier_buf[i]
+				valid:                pc.valid
+			}
+			valid:                   prev.valid
+		}
+	}
+
+	base_alloc_sum := if has_alloc {
+		analysis.summarize(base_alloc_buf, rcfg.summary_config)!
+	} else {
+		analysis.DistributionSummary{}
+	}
+	cand_alloc_sum := if has_alloc {
+		analysis.summarize(cand_alloc_buf, rcfg.summary_config)!
+	} else {
+		analysis.DistributionSummary{}
+	}
+
+	base_quality := base_qa.finish(block_count)!
+	cand_quality := cand_qa.finish(block_count)!
+
+	ok = true
+	return PairedRunReport{
+		corpus_id:                       corpus_lbl
+		seed:                            cfg.seed
+		order_policy:                    cfg.order_policy
+		warmup_scope:                    cfg.warmup_scope
+		env_compat:                      env_compat
+		baseline_name:                   baseline.name_lbl
+		candidate_name:                  candidate.name_lbl
+		baseline_env:                    baseline.env_val
+		candidate_env:                   candidate.env_val
+		baseline_unit:                   baseline.unit_val
+		candidate_unit:                  candidate.unit_val
+		protocol:                        protocol
+		ab_block_count:                  ab_count
+		ba_block_count:                  ba_count
+		baseline_warmup_iters_executed:  base_warmup_iters
+		candidate_warmup_iters_executed: cand_warmup_iters
+		baseline_calibrated_iters:       base_cal_iters
+		candidate_calibrated_iters:      cand_cal_iters
+		overhead_per_sample_ns:          overhead_ns
+		has_overhead:                    has_overhead
+		total_elapsed_ns:                total_elapsed_ns
+		baseline_ns_per_op_summary:      base_ns_sum
+		candidate_ns_per_op_summary:     cand_ns_sum
+		baseline_alloc_bytes_summary:    base_alloc_sum
+		candidate_alloc_bytes_summary:   cand_alloc_sum
+		baseline_quality:                base_quality
+		candidate_quality:               cand_quality
+		work_sink:                       total_sink
+		has_counters:                    has_counters
+		valid:                           true
+		blocks_data:                     blocks_data
+		baseline_counter_deltas:         base_counter_deltas
+		candidate_counter_deltas:        cand_counter_deltas
+	}
+}
+
+// is_valid reports whether r is a live, valid PairedRunReport.
+pub fn (r &PairedRunReport) is_valid() bool {
+	return r != unsafe { nil } && r.valid && r.blocks_data.len > 0
+}
+
+// block_count returns the number of paired blocks in r (0 when invalid).
+pub fn (r &PairedRunReport) block_count() int {
+	if !r.is_valid() {
+		return 0
+	}
+	return r.blocks_data.len
+}
+
+// block_at returns the PairedBlockRecord at index.
+pub fn (r &PairedRunReport) block_at(index int) !PairedBlockRecord {
+	if !r.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized paired run report')
+	}
+	if index < 0 || index >= r.blocks_data.len {
+		return errors.new_literal(err_invalid_sample, .invalid_input, 'block index out of bounds')
+	}
+	return r.blocks_data[index]
+}
+
+// blocks_view returns a borrowed non-owning view of the report's block records (never free).
+pub fn (r &PairedRunReport) blocks_view() []PairedBlockRecord {
+	if !r.is_valid() {
+		return []PairedBlockRecord{}
+	}
+	return r.blocks_data
+}
+
+// baseline_sample_at returns the baseline Sample recorded in block index.
+pub fn (r &PairedRunReport) baseline_sample_at(index int) !Sample {
+	blk := r.block_at(index)!
+	return blk.baseline_sample
+}
+
+// candidate_sample_at returns the candidate Sample recorded in block index.
+pub fn (r &PairedRunReport) candidate_sample_at(index int) !Sample {
+	blk := r.block_at(index)!
+	return blk.candidate_sample
+}
+
+// baseline_counter_delta_at returns the baseline CounterDelta for block index when counters were attached.
+pub fn (r &PairedRunReport) baseline_counter_delta_at(index int) !counters.CounterDelta {
+	if !r.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized paired run report')
+	}
+	if !r.has_counters {
+		return errors.new_literal(err_metric_unavailable, .unavailable, 'counters not attached to paired run')
+	}
+	if index < 0 || index >= r.baseline_counter_deltas.len {
+		return errors.new_literal(err_invalid_sample, .invalid_input, 'counter delta index out of bounds')
+	}
+	return r.baseline_counter_deltas[index]
+}
+
+// candidate_counter_delta_at returns the candidate CounterDelta for block index when counters were attached.
+pub fn (r &PairedRunReport) candidate_counter_delta_at(index int) !counters.CounterDelta {
+	if !r.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized paired run report')
+	}
+	if !r.has_counters {
+		return errors.new_literal(err_metric_unavailable, .unavailable, 'counters not attached to paired run')
+	}
+	if index < 0 || index >= r.candidate_counter_deltas.len {
+		return errors.new_literal(err_invalid_sample, .invalid_input, 'counter delta index out of bounds')
+	}
+	return r.candidate_counter_deltas[index]
+}
+
+// copy_paired_metric_into validates all paired samples and both destination buffers before writing.
+pub fn (r &PairedRunReport) copy_paired_metric_into(metric MetricKind, mut baseline_dst []f64, mut candidate_dst []f64) !int {
+	if !r.is_valid() {
+		return errors.new_literal(err_uninitialized, .invalid_input, 'uninitialized paired run report')
+	}
+	if metric == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unset metric kind')
+	}
+	n := r.blocks_data.len
+	if baseline_dst.len < n || candidate_dst.len < n {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than block_count')
+	}
+	span_bytes := u64(n) * u64(sizeof(f64))
+	base_start := u64(uint(baseline_dst.data))
+	cand_start := u64(uint(candidate_dst.data))
+	dist := if base_start >= cand_start { base_start - cand_start } else { cand_start - base_start }
+	if dist < span_bytes {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'baseline_dst and candidate_dst must not overlap')
+	}
+	for i := 0; i < n; i++ {
+		_ = sample_metric_value(r.blocks_data[i].baseline_sample, metric)!
+		_ = sample_metric_value(r.blocks_data[i].candidate_sample, metric)!
+	}
+	for i := 0; i < n; i++ {
+		baseline_dst[i] = sample_metric_value(r.blocks_data[i].baseline_sample, metric)!
+		candidate_dst[i] = sample_metric_value(r.blocks_data[i].candidate_sample, metric)!
+	}
+	return n
+}
+
+// destroy frees owned paired block/counter buffers and zeroes r idempotently.
+pub fn (mut r PairedRunReport) destroy() {
+	if r.blocks_data.len > 0 || r.blocks_data.cap > 0 {
+		unsafe { r.blocks_data.free() }
+	}
+	if r.baseline_counter_deltas.len > 0 || r.baseline_counter_deltas.cap > 0 {
+		unsafe { r.baseline_counter_deltas.free() }
+	}
+	if r.candidate_counter_deltas.len > 0 || r.candidate_counter_deltas.cap > 0 {
+		unsafe { r.candidate_counter_deltas.free() }
+	}
+	r = PairedRunReport{}
 }
 
 // is_valid reports whether r is a live, valid RunReport.

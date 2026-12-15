@@ -571,3 +571,522 @@ fn test_welch_scale_invariance_and_bootstrap_edge_cases() {
 	assert cmp_conflict.verdict == .inconclusive
 	assert cmp_conflict.inconclusive_reason == .conflicting_signals
 }
+
+fn test_compare_paired_ratios_estimands_bounds_and_negatives() {
+	seed := check.new_seed(69, 77, .xoshiro256ss_v1) or { panic(err.msg()) }
+	base_exact := [100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0]
+	cand_half := [50.0, 100.0, 200.0, 400.0, 800.0, 1600.0]
+	cand_same := [100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0]
+	cand_double := [200.0, 400.0, 800.0, 1600.0, 3200.0, 6400.0]
+	defer {
+		unsafe {
+			base_exact.free()
+			cand_half.free()
+			cand_same.free()
+			cand_double.free()
+		}
+	}
+
+	ests := [
+		PairedRatioEstimator.geometric_mean_of_ratios,
+		PairedRatioEstimator.median_of_ratios,
+		PairedRatioEstimator.ratio_of_medians,
+		PairedRatioEstimator.ratio_of_means,
+	]!
+	for idx := 0; idx < ests.len; idx++ {
+		est := ests[idx]
+		cfg := PairedRatioConfig{
+			direction:           .lower_is_better
+			estimator:           est
+			interval_semantics:  .two_sided_equal_tailed
+			quantile_method:     .linear_r7
+			alpha:               0.05
+			min_effect_ratio:    0.10
+			min_samples:         4
+			bootstrap_seed:      seed
+			bootstrap_resamples: 200
+		}
+		r_half := compare_paired_ratios(base_exact, cand_half, cfg) or { panic(err.msg()) }
+		assert math.abs(r_half.ratio_estimate - 0.5) < 1e-12
+		assert math.abs(r_half.rel_change - (-0.5)) < 1e-12
+		assert math.abs(r_half.speedup - 2.0) < 1e-12
+		assert r_half.verdict == .improved
+		assert r_half.two_sided_ci.upper < 0.90
+
+		r_same := compare_paired_ratios(base_exact, cand_same, cfg) or { panic(err.msg()) }
+		assert math.abs(r_same.ratio_estimate - 1.0) < 1e-12
+		assert r_same.verdict == .no_change
+
+		r_dbl := compare_paired_ratios(base_exact, cand_double, cfg) or { panic(err.msg()) }
+		assert math.abs(r_dbl.ratio_estimate - 2.0) < 1e-12
+		assert math.abs(r_dbl.speedup - 0.5) < 1e-12
+		assert r_dbl.verdict == .regressed
+	}
+
+	// Prove all 4 estimands are genuinely distinct on skewed paired data:
+	// A = [1, 10, 100, 100], B = [4, 30, 50, 200] -> ratios = [4.0, 3.0, 0.5, 2.0]
+	skew_a := [1.0, 10.0, 100.0, 100.0]
+	skew_b := [4.0, 30.0, 50.0, 200.0]
+	defer {
+		unsafe {
+			skew_a.free()
+			skew_b.free()
+		}
+	}
+	base_cfg := PairedRatioConfig{
+		direction:           .lower_is_better
+		estimator:           .geometric_mean_of_ratios
+		interval_semantics:  .two_sided_equal_tailed
+		quantile_method:     .linear_r7
+		alpha:               0.05
+		min_effect_ratio:    0.05
+		min_samples:         4
+		bootstrap_seed:      seed
+		bootstrap_resamples: 200
+	}
+	rg := compare_paired_ratios(skew_a, skew_b, base_cfg) or { panic(err.msg()) }
+	rm := compare_paired_ratios(skew_a, skew_b, PairedRatioConfig{
+		...base_cfg
+		estimator: .median_of_ratios
+	}) or { panic(err.msg()) }
+	rrm := compare_paired_ratios(skew_a, skew_b, PairedRatioConfig{
+		...base_cfg
+		estimator: .ratio_of_medians
+	}) or { panic(err.msg()) }
+	rra := compare_paired_ratios(skew_a, skew_b, PairedRatioConfig{
+		...base_cfg
+		estimator: .ratio_of_means
+	}) or { panic(err.msg()) }
+	assert math.abs(rg.ratio_estimate - math.pow(12.0, 0.25)) < 1e-12
+	assert math.abs(rm.ratio_estimate - 2.5) < 1e-12
+	assert math.abs(rrm.ratio_estimate - (40.0 / 55.0)) < 1e-12
+	assert math.abs(rra.ratio_estimate - (71.0 / 52.75)) < 1e-12
+
+	// Explicitly verify two-sided 95% upper (q97.5) vs one-sided 95% upper (q95) ordering & semantics.
+	b_var := [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0]
+	c_var := [70.0, 75.0, 80.0, 82.0, 84.0, 85.0, 86.0, 88.0, 95.0, 108.0]
+	defer {
+		unsafe {
+			b_var.free()
+			c_var.free()
+		}
+	}
+	res_two := compare_paired_ratios(b_var, c_var, PairedRatioConfig{
+		...base_cfg
+		interval_semantics:  .two_sided_equal_tailed
+		min_effect_ratio:    0.05
+		bootstrap_resamples: 500
+	}) or { panic(err.msg()) }
+	res_one := compare_paired_ratios(b_var, c_var, PairedRatioConfig{
+		...base_cfg
+		interval_semantics:  .one_sided_alpha
+		min_effect_ratio:    0.05
+		bootstrap_resamples: 500
+	}) or { panic(err.msg()) }
+	assert res_two.two_sided_ci.lower <= res_two.one_sided_lower_bound
+	assert res_two.one_sided_lower_bound <= res_two.one_sided_upper_bound
+	assert res_two.one_sided_upper_bound <= res_two.two_sided_ci.upper
+	assert res_two.decision_upper_bound == res_two.two_sided_ci.upper
+	assert res_one.decision_upper_bound == res_one.one_sided_upper_bound
+	assert res_one.one_sided_upper_bound < res_two.two_sided_ci.upper
+
+	// Insufficient samples (< min_samples) -> .inconclusive / .insufficient_samples & has_interval == false (missing != 0)
+	ins := compare_paired_ratios(skew_a, skew_b, PairedRatioConfig{
+		...base_cfg
+		min_samples: 10
+	}) or { panic(err.msg()) }
+	assert ins.verdict == .inconclusive && ins.inconclusive_reason == .insufficient_samples
+	assert !ins.has_interval && !ins.two_sided_ci.valid
+
+	// Exact boundary 90/100 and 110/100 at min_effect_ratio = 0.10 MUST NOT falsely report improved/regressed!
+	b100 := [100.0, 100.0, 100.0, 100.0]
+	c90 := [90.0, 90.0, 90.0, 90.0]
+	c110 := [110.0, 110.0, 110.0, 110.0]
+	defer {
+		unsafe {
+			b100.free()
+			c90.free()
+			c110.free()
+		}
+	}
+	for idx := 0; idx < ests.len; idx++ {
+		bcfg := PairedRatioConfig{
+			...base_cfg
+			estimator:        ests[idx]
+			min_effect_ratio: 0.10
+		}
+		r90 := compare_paired_ratios(b100, c90, bcfg) or { panic(err.msg()) }
+		assert r90.has_interval && r90.verdict == .no_change
+		r110 := compare_paired_ratios(b100, c110, bcfg) or { panic(err.msg()) }
+		assert r110.has_interval && r110.verdict == .no_change
+	}
+
+	// Higher-is-better direction flips improved <-> regressed and speedup == ratio_estimate.
+	hi_imp := compare_paired_ratios(base_exact, cand_double, PairedRatioConfig{
+		...base_cfg
+		direction:        .higher_is_better
+		min_effect_ratio: 0.10
+	}) or { panic(err.msg()) }
+	assert hi_imp.verdict == .improved && math.abs(hi_imp.speedup - 2.0) < 1e-12
+	hi_reg := compare_paired_ratios(base_exact, cand_half, PairedRatioConfig{
+		...base_cfg
+		direction:        .higher_is_better
+		min_effect_ratio: 0.10
+	}) or { panic(err.msg()) }
+	assert hi_reg.verdict == .regressed && math.abs(hi_reg.speedup - 0.5) < 1e-12
+
+	// Subnormal order-invariance and 1e308 overflow immunity in .ratio_of_means:
+	// u = 5e-324: A=[u,u,u,u], B=[u,2u,2u,2u] and [2u,2u,2u,u] must both give exact 1.75!
+	u_sub := math.f64_from_bits(u64(1))
+	sub_a := [u_sub, u_sub, u_sub, u_sub]
+	sub_b1 := [u_sub, 2.0 * u_sub, 2.0 * u_sub, 2.0 * u_sub]
+	sub_b2 := [2.0 * u_sub, 2.0 * u_sub, 2.0 * u_sub, u_sub]
+	big_same := [1e308, 1e308, 1e308, 1e308]
+	defer {
+		unsafe {
+			sub_a.free()
+			sub_b1.free()
+			sub_b2.free()
+			big_same.free()
+		}
+	}
+	sub_cfg := PairedRatioConfig{
+		...base_cfg
+		estimator: .ratio_of_means
+	}
+	rs1 := compare_paired_ratios(sub_a, sub_b1, sub_cfg) or { panic(err.msg()) }
+	rs2 := compare_paired_ratios(sub_a, sub_b2, sub_cfg) or { panic(err.msg()) }
+	assert math.abs(rs1.ratio_estimate - 1.75) < 1e-12
+	assert math.abs(rs2.ratio_estimate - 1.75) < 1e-12
+	rbig := compare_paired_ratios(big_same, big_same, sub_cfg) or { panic(err.msg()) }
+	assert math.abs(rbig.ratio_estimate - 1.0) < 1e-12 && rbig.verdict == .no_change
+
+	// Tiny alpha that rounds 1.0 - alpha/2 to 1.0 fails closed with err_invalid_confidence.
+	if _ := compare_paired_ratios(skew_a, skew_b, PairedRatioConfig{
+		...base_cfg
+		alpha: 1e-20
+	}) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_confidence)
+	}
+
+	// Fail-closed negatives
+	short_b := [1.0, 2.0]
+	singleton := [1.0]
+	with_zero := [1.0, 0.0, 2.0, 3.0]
+	with_neg_zero := [1.0, math.copysign(0.0, -1.0), 2.0, 3.0]
+	with_neg := [1.0, -5.0, 2.0, 3.0]
+	with_nan := [1.0, math.nan(), 2.0, 3.0]
+	with_inf := [1.0, math.inf(1), 2.0, 3.0]
+	huge_num := [1e308, 1e308]
+	tiny_den := [1e-308, 1e-308]
+	defer {
+		unsafe {
+			short_b.free()
+			singleton.free()
+			with_zero.free()
+			with_neg_zero.free()
+			with_neg.free()
+			with_nan.free()
+			with_inf.free()
+			huge_num.free()
+			tiny_den.free()
+		}
+	}
+	if _ := compare_paired_ratios(skew_a, short_b, base_cfg) {
+		assert false
+	} else {
+		assert_err_code(err, err_length_mismatch)
+	}
+	if _ := compare_paired_ratios([]f64{}, []f64{}, base_cfg) {
+		assert false
+	} else {
+		assert_err_code(err, err_empty_samples)
+	}
+	if _ := compare_paired_ratios(singleton, singleton, base_cfg) {
+		assert false
+	} else {
+		assert_err_code(err, err_insufficient_samples)
+	}
+	if _ := compare_paired_ratios(with_zero, skew_b, base_cfg) {
+		assert false
+	} else {
+		assert_err_code(err, err_non_positive_sample)
+	}
+	if _ := compare_paired_ratios(skew_a, with_neg_zero, base_cfg) {
+		assert false
+	} else {
+		assert_err_code(err, err_non_positive_sample)
+	}
+	if _ := compare_paired_ratios(skew_a, with_neg, base_cfg) {
+		assert false
+	} else {
+		assert_err_code(err, err_non_positive_sample)
+	}
+	if _ := compare_paired_ratios(with_nan, skew_b, base_cfg) {
+		assert false
+	} else {
+		assert_err_code(err, err_nan_or_inf)
+	}
+	if _ := compare_paired_ratios(skew_a, with_inf, base_cfg) {
+		assert false
+	} else {
+		assert_err_code(err, err_nan_or_inf)
+	}
+	if _ := compare_paired_ratios(tiny_den, huge_num, PairedRatioConfig{
+		...base_cfg
+		estimator:   .median_of_ratios
+		min_samples: 2
+	}) {
+		assert false
+	} else {
+		assert_err_code(err, err_overflow)
+	}
+	if _ := compare_paired_ratios(skew_a, skew_b, PairedRatioConfig{
+		...base_cfg
+		estimator: .unset
+	}) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	if _ := compare_paired_ratios(skew_a, skew_b, PairedRatioConfig{
+		...base_cfg
+		interval_semantics: .unset
+	}) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	if _ := compare_paired_ratios(skew_a, skew_b, PairedRatioConfig{
+		...base_cfg
+		min_effect_ratio: 1.0
+	}) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	if _ := compare_paired_ratios(skew_a, skew_b, PairedRatioConfig{
+		...base_cfg
+		bootstrap_seed: check.Seed{}
+	}) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+}
+
+fn test_holm_bonferroni_golden_ties_effects_and_negatives() {
+	// 1. m = 1 boundary + exact 0.0 / 1.0 / -0.0 normalization
+	p1 := [0.03]
+	mut dst1 := []HolmEntry{len: 1, cap: 1}
+	defer {
+		unsafe {
+			p1.free()
+			dst1.free()
+		}
+	}
+	s1 := holm_bonferroni_into(p1, 0.05, mut dst1) or { panic(err.msg()) }
+	assert s1.valid && s1.family_size == 1 && s1.statistically_rejected_count == 1
+	assert !s1.has_effects && s1.practically_significant_count == 0
+	assert dst1[0].original_index == 0 && dst1[0].sorted_rank == 0
+	assert math.abs(dst1[0].adjusted_p_value - 0.03) < 1e-12
+	assert dst1[0].statistically_rejected
+
+	// 2. Unsorted with ties, cumulative max monotonicity, and clamp to 1.0:
+	// raw = [0.04, 0.01, 0.01, 0.60, 0.0, 1.0] (m = 6)
+	// sorted: (0.0@4, 0.01@1, 0.01@2, 0.04@0, 0.60@3, 1.0@5)
+	// k=0: 6*0.0=0.0 -> 0.0
+	// k=1: 5*0.01=0.05 -> 0.05
+	// k=2: max(0.05, 4*0.01=0.04) -> 0.05 (tie preserves equal p_adj!)
+	// k=3: max(0.05, 3*0.04=0.12) -> 0.12
+	// k=4: min(1.0, max(0.12, 2*0.60=1.20)) -> 1.0
+	// k=5: min(1.0, max(1.0, 1*1.0=1.0)) -> 1.0
+	p_ties := [0.04, 0.01, 0.01, 0.60, math.copysign(0.0, -1.0), 1.0]
+	mut dst_t := []HolmEntry{len: 6, cap: 6}
+	defer {
+		unsafe {
+			p_ties.free()
+			dst_t.free()
+		}
+	}
+	st := holm_bonferroni_into(p_ties, 0.06, mut dst_t) or { panic(err.msg()) }
+	assert st.family_size == 6 && st.statistically_rejected_count == 3
+	assert math.f64_bits(dst_t[4].raw_p_value) == u64(0)
+	assert dst_t[4].sorted_rank == 0 && dst_t[4].adjusted_p_value == 0.0
+		&& dst_t[4].statistically_rejected
+	assert dst_t[1].sorted_rank == 1 && math.abs(dst_t[1].adjusted_p_value - 0.05) < 1e-12
+		&& dst_t[1].statistically_rejected
+	assert dst_t[2].sorted_rank == 2 && math.abs(dst_t[2].adjusted_p_value - 0.05) < 1e-12
+		&& dst_t[2].statistically_rejected
+	assert dst_t[0].sorted_rank == 3 && math.abs(dst_t[0].adjusted_p_value - 0.12) < 1e-12
+		&& !dst_t[0].statistically_rejected
+	assert dst_t[3].sorted_rank == 4 && dst_t[3].adjusted_p_value == 1.0
+		&& !dst_t[3].statistically_rejected
+	assert dst_t[5].sorted_rank == 5 && dst_t[5].adjusted_p_value == 1.0
+		&& !dst_t[5].statistically_rejected
+
+	// 3. Practical effect gating MUST NOT shrink family size m!
+	// p = [0.005, 0.02, 0.40, 0.80], effects = [-0.01, -0.25, 0.01, 0.01], alpha = 0.05, min_eff = 0.05
+	// Full m = 4: k=0 -> 4*0.005 = 0.02 (< 0.05, NOT practically relevant); k=1 -> 3*0.02 = 0.06 (>= 0.05, NOT rejected!).
+	p_eff := [0.005, 0.02, 0.40, 0.80]
+	effs := [-0.01, -0.25, 0.01, 0.01]
+	mut dst_e := []HolmEntry{len: 4, cap: 4}
+	defer {
+		unsafe {
+			p_eff.free()
+			effs.free()
+			dst_e.free()
+		}
+	}
+	se := holm_bonferroni_with_effects_into(p_eff, effs, HolmConfig{
+		alpha:            0.05
+		min_effect_ratio: 0.05
+	}, mut dst_e) or { panic(err.msg()) }
+	assert se.family_size == 4
+	assert se.has_effects
+	assert se.statistically_rejected_count == 1
+	assert se.practically_significant_count == 0
+	assert dst_e[0].statistically_rejected && !dst_e[0].practically_relevant
+		&& !dst_e[0].practically_significant
+	assert math.abs(dst_e[0].abs_rel_change - 0.01) < 1e-12
+	assert !dst_e[1].statistically_rejected && dst_e[1].practically_relevant
+		&& !dst_e[1].practically_significant
+	assert math.abs(dst_e[1].abs_rel_change - 0.25) < 1e-12
+	assert math.abs(dst_e[1].adjusted_p_value - 0.06) < 1e-12
+
+	// Positive practical-significance fixture (both statistically rejected AND |rel_change| > min_effect_ratio)
+	// plus binary64 boundary fixture (m = 19, alpha = 0.05, p = 0.05 / 19 -> adj = 19 * p < 0.05 in binary64).
+	p_pos := [0.001, 0.004, 0.50, 0.90]
+	rc_pos := [-0.20, 0.15, -0.30, 0.01]
+	mut dst_pos := []HolmEntry{len: 4, cap: 4}
+	defer {
+		unsafe {
+			p_pos.free()
+			rc_pos.free()
+			dst_pos.free()
+		}
+	}
+	s_pos := holm_bonferroni_with_effects_into(p_pos, rc_pos, HolmConfig{
+		alpha:            0.05
+		min_effect_ratio: 0.10
+	}, mut dst_pos) or { panic(err.msg()) }
+	assert s_pos.statistically_rejected_count == 2
+	assert s_pos.practically_significant_count == 2
+	assert dst_pos[0].practically_significant && dst_pos[1].practically_significant
+	assert !dst_pos[2].statistically_rejected && dst_pos[2].practically_relevant
+		&& !dst_pos[2].practically_significant
+
+	mut p_b19 := []f64{len: 19, cap: 19, init: 0.9}
+	p_b19[0] = 0.05 / 19.0
+	mut dst_b19 := []HolmEntry{len: 19, cap: 19}
+	defer {
+		unsafe {
+			p_b19.free()
+			dst_b19.free()
+		}
+	}
+	s_b19 := holm_bonferroni_into(p_b19, 0.05, mut dst_b19) or { panic(err.msg()) }
+	assert dst_b19[0].adjusted_p_value == 19.0 * (0.05 / 19.0)
+	assert s_b19.statistically_rejected_count == if dst_b19[0].adjusted_p_value < 0.05 {
+		1
+	} else {
+		0
+	}
+
+	// 4. Fail-closed negatives & error atomicity (dst sentinel untouched).
+	sentinel := HolmEntry{
+		original_index: 999
+		raw_p_value:    0.42
+	}
+	mut dst_guard := [sentinel, sentinel, sentinel, sentinel]
+	mut dst_small := [sentinel]
+	p_neg := [0.01, -0.001]
+	p_gt1 := [0.01, 1.001]
+	p_nan := [0.01, math.nan()]
+	p_inf := [0.01, math.inf(1)]
+	p_two := [0.01, 0.02]
+	eff_nan := [0.1, math.nan()]
+	defer {
+		unsafe {
+			dst_guard.free()
+			dst_small.free()
+			p_neg.free()
+			p_gt1.free()
+			p_nan.free()
+			p_inf.free()
+			p_two.free()
+			eff_nan.free()
+		}
+	}
+	if _ := holm_bonferroni_into(p_eff, 0.05, mut dst_small) {
+		assert false
+	} else {
+		assert_err_code(err, err_buffer_too_small)
+	}
+	assert dst_small[0].original_index == 999
+
+	if _ := holm_bonferroni_into(p_neg, 0.05, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_p_value)
+	}
+	if _ := holm_bonferroni_into(p_gt1, 0.05, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_p_value)
+	}
+	if _ := holm_bonferroni_into(p_nan, 0.05, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_nan_or_inf)
+	}
+	if _ := holm_bonferroni_into(p_inf, 0.05, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_nan_or_inf)
+	}
+	if _ := holm_bonferroni_into([]f64{}, 0.05, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_empty_samples)
+	}
+	if _ := holm_bonferroni_into(p_eff, 0.0, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_confidence)
+	}
+	if _ := holm_bonferroni_into(p_eff, 0.5, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_confidence)
+	}
+	if _ := holm_bonferroni_with_effects_into(p_eff, p_neg, HolmConfig{
+		alpha:            0.05
+		min_effect_ratio: 0.05
+	}, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_length_mismatch)
+	}
+	if _ := holm_bonferroni_with_effects_into(p1, eff_nan[..1], HolmConfig{
+		alpha:            0.05
+		min_effect_ratio: -0.1
+	}, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	if _ := holm_bonferroni_with_effects_into(p_two, eff_nan, HolmConfig{
+		alpha:            0.05
+		min_effect_ratio: 0.05
+	}, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_nan_or_inf)
+	}
+	for g in dst_guard {
+		assert g.original_index == 999 && g.raw_p_value == 0.42 && !g.valid
+	}
+}

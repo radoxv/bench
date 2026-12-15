@@ -290,3 +290,304 @@ fn test_law_welch_scale_invariance_and_student_t_tails() {
 	oracle_cauchy := -1.0 / math.tan(math.pi * 1e-20)
 	assert check_close(crit_cauchy, oracle_cauchy, 1e-9, 1e-9)
 }
+
+fn test_law_compare_paired_ratios_reciprocity_drift_and_mc_coverage() {
+	seed := check.new_seed(777, 888, .xoshiro256ss_v1) or { panic(err.msg()) }
+
+	// 1. Exact swap reciprocity for geometric_mean_of_ratios, ratio_of_medians, and ratio_of_means:
+	// est(A, B) * est(B, A) == 1.0, and deterministic reproducibility across repeated calls.
+	pa := [12.0, 25.0, 41.0, 88.0, 15.0, 63.0, 34.0, 91.0]
+	pb := [9.0, 21.0, 30.0, 72.0, 13.0, 50.0, 26.0, 77.0]
+	defer {
+		unsafe {
+			pa.free()
+			pb.free()
+		}
+	}
+	recip_ests := [
+		PairedRatioEstimator.geometric_mean_of_ratios,
+		PairedRatioEstimator.ratio_of_medians,
+		PairedRatioEstimator.ratio_of_means,
+	]!
+	for idx := 0; idx < recip_ests.len; idx++ {
+		cfg := PairedRatioConfig{
+			direction:           .lower_is_better
+			estimator:           recip_ests[idx]
+			interval_semantics:  .two_sided_equal_tailed
+			quantile_method:     .linear_r7
+			alpha:               0.05
+			min_effect_ratio:    0.05
+			min_samples:         5
+			bootstrap_seed:      seed
+			bootstrap_resamples: 300
+		}
+		ab := compare_paired_ratios(pa, pb, cfg) or { panic(err.msg()) }
+		ab_rep := compare_paired_ratios(pa, pb, cfg) or { panic(err.msg()) }
+		ba := compare_paired_ratios(pb, pa, cfg) or { panic(err.msg()) }
+		assert math.f64_bits(ab.two_sided_ci.lower) == math.f64_bits(ab_rep.two_sided_ci.lower)
+		assert math.f64_bits(ab.two_sided_ci.upper) == math.f64_bits(ab_rep.two_sided_ci.upper)
+		assert check_close(ab.ratio_estimate * ba.ratio_estimate, 1.0, 1e-12, 1e-12)
+		assert ab.two_sided_ci.lower <= ab.one_sided_lower_bound
+		assert ab.one_sided_lower_bound <= ab.one_sided_upper_bound
+		assert ab.one_sided_upper_bound <= ab.two_sided_ci.upper
+	}
+
+	// 2. Paired bootstrap cancels shared block drift that blinds unpaired compare_samples.
+	n_drift := 16
+	mut drift_a := []f64{len: n_drift, cap: n_drift}
+	mut drift_b := []f64{len: n_drift, cap: n_drift}
+	defer {
+		unsafe {
+			drift_a.free()
+			drift_b.free()
+		}
+	}
+	for i := 0; i < n_drift; i++ {
+		drift_a[i] = 100.0 + 150.0 * f64(i)
+		drift_b[i] = 0.85 * drift_a[i]
+	}
+	unpaired := compare_samples(drift_a, drift_b, CompareConfig{
+		direction:           .lower_is_better
+		estimator:           .median
+		decision_rule:       .bootstrap_ci_and_threshold
+		quantile_method:     .linear_r7
+		outlier_policy:      .tukey_iqr
+		alpha:               0.05
+		min_effect_ratio:    0.05
+		min_samples:         6
+		bootstrap_seed:      seed
+		bootstrap_resamples: 300
+	}) or { panic(err.msg()) }
+	paired := compare_paired_ratios(drift_a, drift_b, PairedRatioConfig{
+		direction:           .lower_is_better
+		estimator:           .geometric_mean_of_ratios
+		interval_semantics:  .two_sided_equal_tailed
+		quantile_method:     .linear_r7
+		alpha:               0.05
+		min_effect_ratio:    0.05
+		min_samples:         6
+		bootstrap_seed:      seed
+		bootstrap_resamples: 300
+	}) or { panic(err.msg()) }
+	assert unpaired.verdict == .inconclusive
+	assert paired.verdict == .improved
+	assert check_close(paired.ratio_estimate, 0.85, 1e-12, 1e-12)
+	assert paired.two_sided_ci.upper < 0.90
+
+	// 3. Monte Carlo empirical 95% two-sided CI coverage oracle on log-normal paired blocks:
+	// True ratio theta = 0.80, common block scale ~ exp(N(0, 0.5^2)), paired log-ratio ~ N(ln(0.80), 0.12^2).
+	mc_trials := 200
+	mc_n := 30
+	true_ratio := 0.80
+	log_true := math.log(true_ratio)
+	mut mc_rng := seed.rng() or { panic(err.msg()) }
+	mut mc_a := []f64{len: mc_n, cap: mc_n}
+	mut mc_b := []f64{len: mc_n, cap: mc_n}
+	defer {
+		unsafe {
+			mc_a.free()
+			mc_b.free()
+		}
+	}
+	mut covered := 0
+	for t := 0; t < mc_trials; t++ {
+		for i := 0; i < mc_n; i++ {
+			blk_scale := 100.0 * math.exp(mc_rng.normal(0.0, 0.5) or { panic(err.msg()) })
+			eps := mc_rng.normal(log_true, 0.12) or { panic(err.msg()) }
+			mc_a[i] = blk_scale
+			mc_b[i] = blk_scale * math.exp(eps)
+		}
+		trial_seed := seed.derive(u64(t + 1)) or { panic(err.msg()) }
+		res := compare_paired_ratios(mc_a, mc_b, PairedRatioConfig{
+			direction:           .lower_is_better
+			estimator:           .geometric_mean_of_ratios
+			interval_semantics:  .two_sided_equal_tailed
+			quantile_method:     .linear_r7
+			alpha:               0.05
+			min_effect_ratio:    0.05
+			min_samples:         10
+			bootstrap_seed:      trial_seed
+			bootstrap_resamples: 250
+		}) or { panic(err.msg()) }
+		if res.two_sided_ci.lower <= true_ratio && true_ratio <= res.two_sided_ci.upper {
+			covered++
+		}
+	}
+	coverage := f64(covered) / f64(mc_trials)
+	assert coverage >= 0.88 && coverage <= 0.99
+}
+
+// Independent sequential step-down Holm (1979) threshold oracle:
+// sorts (p_i, i) via naive O(m^2) selection sort and rejects strictly while p_(k) < alpha / (m - k).
+fn holm_stepdown_threshold_oracle(p_values []f64, alpha f64, mut out_rejected []bool) int {
+	m := p_values.len
+	mut used := []bool{len: m, cap: m}
+	defer {
+		unsafe { used.free() }
+	}
+	for i := 0; i < m; i++ {
+		out_rejected[i] = false
+	}
+	mut stopped := false
+	mut rej_count := 0
+	for k := 0; k < m; k++ {
+		mut best := -1
+		for i := 0; i < m; i++ {
+			if used[i] {
+				continue
+			}
+			if best == -1 || p_values[i] < p_values[best] {
+				best = i
+			}
+		}
+		used[best] = true
+		if !stopped {
+			thresh := alpha / f64(m - k)
+			if p_values[best] < thresh {
+				out_rejected[best] = true
+				rej_count++
+			} else {
+				stopped = true
+			}
+		}
+	}
+	return rej_count
+}
+
+fn test_law_holm_bonferroni_independent_oracle_and_fwer() {
+	seed := check.new_seed(71, 2026, .xoshiro256ss_v1) or { panic(err.msg()) }
+	mut rng := seed.rng() or { panic(err.msg()) }
+
+	// 1. Compare holm_bonferroni_into against independent O(m^2) threshold step-down oracle
+	// across m = 1..64 including ties, 0.0, 1.0, and shuffled inputs.
+	sizes := [1, 2, 3, 5, 8, 16, 32, 64]!
+	max_m := 64
+	mut p_buf := []f64{len: max_m, cap: max_m}
+	mut perm_buf := []f64{len: max_m, cap: max_m}
+	mut perm_idx := []int{len: max_m, cap: max_m}
+	mut dst := []HolmEntry{len: max_m, cap: max_m}
+	mut dst_perm := []HolmEntry{len: max_m, cap: max_m}
+	mut oracle_rej := []bool{len: max_m, cap: max_m}
+	mut rank_adj := []f64{len: max_m, cap: max_m}
+	defer {
+		unsafe {
+			p_buf.free()
+			perm_buf.free()
+			perm_idx.free()
+			dst.free()
+			dst_perm.free()
+			oracle_rej.free()
+			rank_adj.free()
+		}
+	}
+
+	alpha := 0.05
+	for s_idx := 0; s_idx < sizes.len; s_idx++ {
+		m := sizes[s_idx]
+		for trial := 0; trial < 5; trial++ {
+			for i := 0; i < m; i++ {
+				kind := int(rng.next_u64_bounded(u64(6)) or { panic(err.msg()) })
+				if kind == 0 {
+					p_buf[i] = 0.0
+				} else if kind == 1 {
+					p_buf[i] = 1.0
+				} else if kind == 2 {
+					p_buf[i] = 0.0073 // induces exact ties
+				} else if kind == 3 {
+					p_buf[i] = rng.uniform_f64(0.0, 0.04) or { panic(err.msg()) }
+				} else {
+					p_buf[i] = rng.uniform_f64(0.05, 0.99) or { panic(err.msg()) }
+				}
+			}
+
+			mut p_slice := unsafe { p_buf[..m] }
+			mut dst_slice := unsafe { dst[..m] }
+			mut or_slice := unsafe { oracle_rej[..m] }
+			summary := holm_bonferroni_into(p_slice, alpha, mut dst_slice) or { panic(err.msg()) }
+			oracle_cnt := holm_stepdown_threshold_oracle(p_slice, alpha, mut or_slice)
+
+			assert summary.family_size == m
+			mut near_boundary := false
+			for i := 0; i < m; i++ {
+				e := dst_slice[i]
+				assert e.valid && e.original_index == i
+				assert e.adjusted_p_value >= e.raw_p_value - 1e-15
+				assert e.adjusted_p_value >= 0.0 && e.adjusted_p_value <= 1.0
+				if math.abs(f64(m - e.sorted_rank) * e.raw_p_value - alpha) < 1e-14 {
+					near_boundary = true
+				}
+				rank_adj[e.sorted_rank] = e.adjusted_p_value
+			}
+			if !near_boundary {
+				assert summary.statistically_rejected_count == oracle_cnt
+				for i := 0; i < m; i++ {
+					assert dst_slice[i].statistically_rejected == or_slice[i]
+				}
+			}
+			// Monotonicity along sorted_rank 0..m-1
+			for k := 1; k < m; k++ {
+				assert rank_adj[k] >= rank_adj[k - 1]
+			}
+
+			// Permutation equivariance: shuffling input permutes adjusted_p_value identically.
+			for i := 0; i < m; i++ {
+				perm_idx[i] = i
+			}
+			for i := m - 1; i > 0; i-- {
+				j := int(rng.next_u64_bounded(u64(i + 1)) or { panic(err.msg()) })
+				tmp := perm_idx[i]
+				perm_idx[i] = perm_idx[j]
+				perm_idx[j] = tmp
+			}
+			for i := 0; i < m; i++ {
+				perm_buf[i] = p_slice[perm_idx[i]]
+			}
+			mut perm_slice := unsafe { perm_buf[..m] }
+			mut dst_perm_slice := unsafe { dst_perm[..m] }
+			_ = holm_bonferroni_into(perm_slice, alpha, mut dst_perm_slice) or { panic(err.msg()) }
+			for i := 0; i < m; i++ {
+				orig := perm_idx[i]
+				assert math.f64_bits(dst_perm_slice[i].adjusted_p_value) == math.f64_bits(dst_slice[orig].adjusted_p_value)
+			}
+		}
+	}
+
+	// 2. Monte Carlo FWER control on uniform global-null p-value suites (m = 10, 1000 suites, alpha = 0.05).
+	fwer_trials := 1000
+	fwer_m := 10
+	mut fwer_p := []f64{len: fwer_m, cap: fwer_m}
+	mut fwer_dst := []HolmEntry{len: fwer_m, cap: fwer_m}
+	defer {
+		unsafe {
+			fwer_p.free()
+			fwer_dst.free()
+		}
+	}
+	mut holm_false_alarms := 0
+	mut uncorr_false_alarms := 0
+	for _ in 0 .. fwer_trials {
+		mut any_uncorr := false
+		for i := 0; i < fwer_m; i++ {
+			u := rng.uniform_f64(0.0, 1.0) or { panic(err.msg()) }
+			fwer_p[i] = u
+			if u < alpha {
+				any_uncorr = true
+			}
+		}
+		if any_uncorr {
+			uncorr_false_alarms++
+		}
+		hsum := holm_bonferroni_into(fwer_p, alpha, mut fwer_dst) or { panic(err.msg()) }
+		if hsum.statistically_rejected_count > 0 {
+			holm_false_alarms++
+		}
+	}
+	holm_fwer := fwer_rate(holm_false_alarms, fwer_trials)
+	uncorr_fwer := fwer_rate(uncorr_false_alarms, fwer_trials)
+	assert holm_fwer <= 0.065
+	assert uncorr_fwer >= 0.35
+}
+
+fn fwer_rate(hits int, trials int) f64 {
+	return f64(hits) / f64(trials)
+}

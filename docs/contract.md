@@ -10,9 +10,9 @@ approved DRIFT contracts define verified behaviour.
 
 | Contract ID | Surface | `bind.code` scope | Cases |
 | --- | --- | --- | --- |
-| `bench-core` | `bench` | `*.v`, `bench_blackbox.h` (root module sources, C barrier, unit tests, and law tests) | 12 |
-| `bench-counters` | `bench.counters` | `counters/**` | 12 |
-| `bench-analysis` | `bench.analysis` | `analysis/**` | 12 |
+| `bench-core` | `bench` | `*.v`, `bench_blackbox.h` (root module sources, C barrier, unit tests, and law tests) | 17 |
+| `bench-counters` | `bench.counters` | `counters/**` | 25 |
+| `bench-analysis` | `bench.analysis` | `analysis/**` | 20 |
 | `bench-baseline` | `bench.baseline` | `baseline/**` | 12 |
 
 All `bind.code` scopes are strictly disjoint and cover every production source,

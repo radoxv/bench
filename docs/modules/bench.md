@@ -7,7 +7,7 @@
 ## 1. Version & Local Error Codes (`50000..50099`)
 
 ```v
-pub const version = '0.2.0'
+pub const version = '0.3.0'
 pub const max_label_len = 64
 pub const max_run_samples = 25_000
 
@@ -521,3 +521,136 @@ pub fn compare_series(baseline CompareSeries, candidate CompareSeries, cfg Bench
      first failing `gate_reason`.
   5. `copy_metric_into` validates all samples and `dst.len >= sample_count()`
      before writing to `dst` (strictly error-atomic).
+
+## 7. Randomized Paired A/B Blocks (`runner.v`)
+
+Executes `baseline` and `candidate` in paired `AB` / `BA` blocks scheduled
+deterministically from `check.Seed`, separating warmup from measurement and
+recording per-block execution order, block index, corpus identity, and variant
+identity.
+
+```v
+pub enum PairedOrderPolicy {
+	unset
+	balanced_randomized // exact 50/50 AB and BA split shuffled via Fisher-Yates (requires even sample_count >= 2)
+	independent_coin    // independent 50/50 coin flip per block (requires sample_count >= 2)
+}
+
+pub enum PairedBlockOrder {
+	unset
+	ab
+	ba
+}
+
+pub enum PairedWarmupScope {
+	unset
+	disabled           // requires run_config.warmup_policy == .disabled
+	once_before_blocks // runs warmup once per variant before block 0
+	per_block          // runs warmup immediately before each measured variant inside every block
+}
+
+pub struct PairedRunConfig {
+pub:
+	corpus_id    string
+	seed         check.Seed
+	order_policy PairedOrderPolicy
+	warmup_scope PairedWarmupScope
+	env_policy   EnvCompatibilityPolicy
+	run_config   RunConfig
+}
+
+pub struct PairedBlockRecord {
+pub:
+	block_index             int
+	order                   PairedBlockOrder
+	corpus_id               Label
+	baseline_variant        Label
+	candidate_variant       Label
+	first_variant           Label
+	second_variant          Label
+	baseline_exec_position  int
+	candidate_exec_position int
+	baseline_sample         Sample
+	candidate_sample        Sample
+	valid                   bool
+}
+
+pub struct PairedRunReport {
+pub:
+	corpus_id                       Label
+	seed                            check.Seed
+	order_policy                    PairedOrderPolicy
+	warmup_scope                    PairedWarmupScope
+	env_compat                      EnvCompatibilityReport
+	baseline_name                   Label
+	candidate_name                  Label
+	baseline_env                    Environment
+	candidate_env                   Environment
+	baseline_unit                   FunctionalUnit
+	candidate_unit                  FunctionalUnit
+	protocol                        RunProtocol
+	ab_block_count                  int
+	ba_block_count                  int
+	baseline_warmup_iters_executed  u64
+	candidate_warmup_iters_executed u64
+	baseline_calibrated_iters       u64
+	candidate_calibrated_iters      u64
+	overhead_per_sample_ns          u64
+	has_overhead                    bool
+	total_elapsed_ns                u64
+	baseline_ns_per_op_summary      analysis.DistributionSummary
+	candidate_ns_per_op_summary     analysis.DistributionSummary
+	baseline_alloc_bytes_summary    analysis.DistributionSummary
+	candidate_alloc_bytes_summary   analysis.DistributionSummary
+	baseline_quality                QualityObservation
+	candidate_quality               QualityObservation
+	work_sink                       u64
+	has_counters                    bool
+	valid                           bool
+mut:
+	blocks_data              []PairedBlockRecord
+	baseline_counter_deltas  []counters.CounterDelta
+	candidate_counter_deltas []counters.CounterDelta
+}
+
+pub fn run_paired(baseline Case, candidate Case, cfg PairedRunConfig) !PairedRunReport
+pub fn (r &PairedRunReport) is_valid() bool
+pub fn (r &PairedRunReport) block_count() int
+pub fn (r &PairedRunReport) block_at(index int) !PairedBlockRecord
+pub fn (r &PairedRunReport) blocks_view() []PairedBlockRecord // borrowed; never free
+pub fn (r &PairedRunReport) baseline_sample_at(index int) !Sample
+pub fn (r &PairedRunReport) candidate_sample_at(index int) !Sample
+pub fn (r &PairedRunReport) baseline_counter_delta_at(index int) !counters.CounterDelta
+pub fn (r &PairedRunReport) candidate_counter_delta_at(index int) !counters.CounterDelta
+pub fn (r &PairedRunReport) copy_paired_metric_into(metric MetricKind, mut baseline_dst []f64, mut candidate_dst []f64) !int
+pub fn (mut r PairedRunReport) destroy()
+```
+
+**Paired execution invariants:**
+- **Fail-closed same-host parity:** validates `corpus_id` (non-empty printable
+  ASCII `Label`), `seed.is_valid()`, non-`.unset` `order_policy`/`warmup_scope`/
+  `env_policy`, rejects `env_policy == .allow_cross_machine` (paired blocks
+  execute on a single host and monotonic clock), enforces `warmup_scope`
+  agreement with `run_config.warmup_policy`, `sample_count >= 2` (and even
+  under `.balanced_randomized`), clock domain parity on both cases,
+  `check_environment_compatibility(..., env_policy)` (`err_environment_mismatch`),
+  and `baseline.unit().compatible_with(candidate.unit())` (`err_unit_mismatch`).
+- **Warmup isolation & per-slot budget:** warmup runs outside measured timers,
+  hardware counter reads, and allocation tracker snapshots; warmup executions
+  are never added to `blocks_data`. `max_total_duration_ns` is checked before
+  every slot inside every block as well as after calibration/warmup.
+- **A/A controls & hook lifecycle:** `baseline` and `candidate` may share a
+  name for A/A controls (use distinct variant labels when distinguishing
+  `first_variant`/`second_variant` in logs). If both cases use `.once_per_run`
+  hooks, `setup` and `teardown` are invoked once per case argument.
+- **Drift reduction, not immunity:** balanced randomized `AB`/`BA` blocks
+  cancel purely linear time drift on mean paired differences and reduce
+  order/thermal bias, without claiming immunity to non-stationary OS scheduling
+  jitter or bursty background load. Derive distinct child seeds via
+  `seed.derive(...)` when feeding both `run_paired` and `compare_paired_ratios`.
+- **Ownership, overlap check & cleanup:** `PairedRunReport` is a single-owner
+  container with idempotent `destroy()`. `copy_paired_metric_into` rejects
+  overlapping `baseline_dst` / `candidate_dst` backing buffers
+  (`err_invalid_config`) and validates all samples before writing. If
+  `candidate` setup fails after `baseline` setup succeeded under `.once_per_run`,
+  `baseline.teardown` still executes via `defer`.

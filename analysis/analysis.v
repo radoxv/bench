@@ -23,6 +23,9 @@ pub const err_invalid_confidence = 50208
 pub const err_limit_exceeded = 50209
 pub const err_overflow = 50210
 pub const err_buffer_too_small = 50211
+pub const err_length_mismatch = 50212
+pub const err_non_positive_sample = 50213
+pub const err_invalid_p_value = 50214
 
 fn validate_samples(samples []f64, min_len int) ! {
 	if samples.len == 0 {
@@ -46,6 +49,13 @@ fn alloc_f64_buf(n int) ![]f64 {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'sample buffer exceeds capacity')
 	}
 	return []f64{len: n, cap: n}
+}
+
+fn alloc_int_buf(n int) ![]int {
+	if n < 0 || !memory.check_array_metadata_cap(n, u64(sizeof(int))) {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'index buffer exceeds capacity')
+	}
+	return []int{len: n, cap: n}
 }
 
 fn sift_down_f64(mut a []f64, start int, end int) {

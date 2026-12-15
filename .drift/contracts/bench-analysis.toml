@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "bench-analysis"
-intent = "Verify bench.analysis: distinct linear_r7 vs nearest_rank quantiles, error-atomic Tukey and MAD outlier classification, deterministic Lanczos/Lentz Student-t CDF and critical values, Welch t-test and Mann-Whitney U with consistent candidate-vs-baseline orientation and Cliff's delta, seeded with-replacement bootstrap CIs, and strict per-rule compare_samples verdicts."
+intent = "Verify bench.analysis: distinct linear_r7 vs nearest_rank quantiles, error-atomic Tukey and MAD outlier classification, deterministic Lanczos/Lentz Student-t CDF and critical values, Welch t-test and Mann-Whitney U with consistent candidate-vs-baseline orientation and Cliff's delta, seeded with-replacement bootstrap CIs, strict per-rule compare_samples verdicts, paired ratio bootstrap with explicit estimands and one-sided vs two-sided bounds, and step-down Holm-Bonferroni multiple-testing correction with separate practical-effect gating."
 
 [use]
 profile = "bench-api@1"
@@ -139,6 +139,99 @@ when.samples = [10.0, 11.0, 12.0, 13.0, 14.0]
 when.samples_b = [10.0, 11.0, 12.0, 13.0, 14.0]
 then.ok = false
 then.error_code = "50201"
+then.category = "invalid_input"
+
+[cases.compare-paired-ratios-exact-estimand-and-reproducible]
+at = ["unit"]
+writes = []
+when.operation = "paired_ratios_exact_and_reproducible"
+when.samples = [100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0]
+when.samples_b = [50.0, 100.0, 200.0, 400.0, 800.0, 1600.0]
+when.int_input = 69
+then.ok = true
+then.error_code = ""
+then.status = "improved"
+then.float_output = 0.5
+then.float_secondary = 2.0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.compare-paired-ratios-interval-semantics-distinguished]
+at = ["unit"]
+writes = []
+when.operation = "paired_ratios_interval_semantics"
+when.samples = [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0]
+when.samples_b = [70.0, 75.0, 80.0, 82.0, 84.0, 85.0, 86.0, 88.0, 95.0, 108.0]
+when.int_input = 69
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.compare-paired-ratios-length-mismatch-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "paired_ratios_length_mismatch"
+when.samples = [10.0, 20.0, 30.0]
+when.samples_b = [10.0, 20.0]
+then.ok = false
+then.error_code = "50212"
+then.category = "invalid_input"
+
+[cases.compare-paired-ratios-non-positive-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "paired_ratios_non_positive"
+when.samples = [10.0, 0.0, 30.0]
+when.samples_b = [10.0, 20.0, 30.0]
+then.ok = false
+then.error_code = "50213"
+then.category = "invalid_input"
+
+[cases.compare-paired-ratios-nan-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "paired_ratios_nan_rejected"
+then.ok = false
+then.error_code = "50205"
+then.category = "invalid_input"
+
+[cases.holm-bonferroni-step-down-ties-and-index-restore]
+at = ["unit"]
+writes = ["out"]
+when.operation = "holm_stepdown_ties"
+when.samples = [0.04, 0.01, 0.01, 0.50]
+when.float_input = 0.05
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.float_output = 0.08
+then.float_secondary = 0.04
+then.bool_output = true
+
+[cases.holm-bonferroni-practical-effect-preserves-family-size]
+at = ["unit"]
+writes = ["out"]
+when.operation = "holm_practical_effect_full_family"
+when.samples = [0.005, 0.02, 0.40, 0.80]
+when.samples_b = [-0.01, -0.25, 0.01, 0.01]
+when.float_input = 0.05
+when.float_arg = 0.05
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 0
+then.float_output = 0.06
+then.bool_output = true
+
+[cases.holm-bonferroni-invalid-p-value-fails-atomic]
+at = ["unit"]
+writes = []
+when.operation = "holm_invalid_p_atomic"
+when.samples = [0.01, 1.25]
+when.float_input = 0.05
+then.ok = false
+then.error_code = "50214"
 then.category = "invalid_input"
 
 [approval]

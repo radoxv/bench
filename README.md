@@ -124,9 +124,9 @@ regression comparison, hardware/custom counters, and CRC32C baseline storage
 
 | Module | Import | Summary |
 | :--- | :--- | :--- |
-| [Bench](docs/modules/bench.md) | `import bench` | `black_box_*` barriers, `Environment`, `FunctionalUnit`, `Case`, `Bencher`, `RunReport`, `bench.run`, `bench.compare` |
-| [Counters](docs/modules/counters.md) | `import bench.counters` | `CounterSet` (Linux `perf_event_open` + custom provider), `CounterAvailability`, multiplexing scaling, `AllocTracker` |
-| [Analysis](docs/modules/analysis.md) | `import bench.analysis` | `DistributionSummary` (`p50`..`p999`, IQR, MAD), Student-t and bootstrap CIs, Welch's t-test, Mann-Whitney U, Cliff's delta |
+| [Bench](docs/modules/bench.md) | `import bench` | `black_box_*` barriers, `Environment`, `FunctionalUnit`, `Case`, `Bencher`, `RunReport`, `bench.run`, `bench.run_paired`, `bench.compare` |
+| [Counters](docs/modules/counters.md) | `import bench.counters` | `CounterSet` (Linux `perf_event_open` + custom provider), `CounterAvailability`, multiplexing scaling, `AllocTracker`, RSS & allocator telemetry |
+| [Analysis](docs/modules/analysis.md) | `import bench.analysis` | `DistributionSummary` (`p50`..`p999`, IQR, MAD), Student-t and bootstrap CIs, Welch's t-test, Mann-Whitney U, Cliff's delta, paired ratio bootstrap, Holm-Bonferroni |
 | [Baseline](docs/modules/baseline.md) | `import bench.baseline` | CRC32C-framed (`RBNCH001`) `Baseline` persistence (`save_file`/`load_file`), `compare_against_baseline`, JSON/text formatting |
 
 ## Scope & Limits
@@ -144,8 +144,8 @@ regression comparison, hardware/custom counters, and CRC32C baseline storage
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 61
-cases, all owner-approved). Install dependencies in `~/.vmodules` or as sibling
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (4 contracts / 74
+cases). Install dependencies in `~/.vmodules` or as sibling
 checkouts.
 
 ```sh
