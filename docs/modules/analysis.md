@@ -22,6 +22,9 @@ pub const err_invalid_confidence = 50208    // .invalid_input
 pub const err_limit_exceeded = 50209        // .limit_exceeded
 pub const err_overflow = 50210              // .invalid_input
 pub const err_buffer_too_small = 50211      // .invalid_input
+pub const err_length_mismatch = 50212       // .invalid_input
+pub const err_non_positive_sample = 50213   // .invalid_input
+pub const err_invalid_p_value = 50214       // .invalid_input
 ```
 
 ## 2. Descriptive Summaries & Outlier Classification (`distribution.v`)
@@ -306,3 +309,159 @@ pub fn compare_samples(baseline []f64, candidate []f64, cfg CompareConfig) !Comp
   two-sided p-value when `n_base * n_cand <= 400` and zero ties), and returns
   `z_stat = 0.0, p_value = 1.0, cliffs_delta = 0.0` when all combined values
   are tied.
+
+## 5. Paired Ratio Bootstrap (`compare_paired_ratios`)
+
+Evaluates candidate-over-baseline ratios (`B / A`) across aligned, strictly
+positive paired block observations (`baseline[i] > 0`, `candidate[i] > 0`).
+Always resamples **pairs/blocks** `(baseline[idx], candidate[idx])` together
+with replacement using a single deterministic `check.Seed` stream (never
+independent streams and never pseudoreplicated inner iterations).
+
+```v
+pub enum PairedRatioEstimator {
+	unset
+	geometric_mean_of_ratios // exp(mean(ln(b_i) - ln(a_i))) == GM(B) / GM(A)
+	median_of_ratios         // median(b_i / a_i) under cfg.quantile_method
+	ratio_of_medians         // median(B) / median(A) on paired resamples
+	ratio_of_means           // mean(B) / mean(A) on paired resamples
+}
+
+pub enum RatioIntervalSemantics {
+	unset
+	two_sided_equal_tailed // verdict uses [q(alpha/2), q(1 - alpha/2)]
+	one_sided_alpha        // verdict uses one-sided (1-alpha) bounds [q(alpha), q(1 - alpha)]
+}
+
+pub struct PairedRatioConfig {
+pub:
+	direction           OptimizationDirection
+	estimator           PairedRatioEstimator
+	interval_semantics  RatioIntervalSemantics
+	quantile_method     QuantileMethod
+	alpha               f64 // strictly in (0.0, 0.5); nominal confidence_level = 1.0 - alpha
+	min_effect_ratio    f64 // finite in [0.0, 1.0); ratio thresholds are 1 - min_effect_ratio and 1 + min_effect_ratio
+	min_samples         int // 2..max_analysis_samples
+	bootstrap_seed      check.Seed
+	bootstrap_resamples int // 100..max_bootstrap_resamples
+}
+
+pub struct PairedRatioResult {
+pub:
+	verdict               Verdict
+	inconclusive_reason   InconclusiveReason
+	direction             OptimizationDirection
+	estimator             PairedRatioEstimator
+	interval_semantics    RatioIntervalSemantics
+	pair_count            int
+	alpha                 f64
+	confidence_level      f64
+	ratio_estimate        f64
+	rel_change            f64 // ratio_estimate - 1.0
+	speedup               f64 // 1 / ratio_estimate for lower_is_better; ratio_estimate for higher_is_better
+	has_interval          bool // false when pair_count < min_samples (missing != 0; do not read bounds)
+	two_sided_ci          ConfidenceInterval // [q(alpha/2), q(1 - alpha/2)] using linear_r7
+	one_sided_lower_bound f64                // q(alpha) using linear_r7
+	one_sided_upper_bound f64                // q(1 - alpha) using linear_r7
+	decision_lower_bound  f64                // bound used by verdict per interval_semantics
+	decision_upper_bound  f64                // bound used by verdict per interval_semantics
+	valid                 bool
+}
+
+pub fn compare_paired_ratios(baseline []f64, candidate []f64, cfg PairedRatioConfig) !PairedRatioResult
+```
+
+**Explicit interval semantics & invariants:**
+- Always check `has_interval` (and `two_sided_ci.valid`) before inspecting
+  interval bounds: when `2 <= pair_count < cfg.min_samples`, `verdict` is
+  `.inconclusive` (`.insufficient_samples`) and `has_interval == false`
+  (missing data is never treated as `0.0`).
+- `two_sided_ci.upper` is `q(1 - alpha/2)` (for `alpha = 0.05`, the 97.5th
+  percentile, i.e., the upper endpoint of the two-sided 95% equal-tailed CI and
+  a conservative 97.5% one-sided upper bound).
+- `one_sided_upper_bound` is `q(1 - alpha)` (for `alpha = 0.05`, the exact
+  one-sided 95% upper confidence bound for a pre-declared one-sided acceptance
+  criterion such as `upper_95(B/A) < 0.90`). When testing both directions
+  simultaneously without pre-declaring one direction, prefer
+  `.two_sided_equal_tailed` so bidirectional Type I error stays at `alpha`
+  (under `.one_sided_alpha`, the two-sided bracket `[q(alpha), q(1 - alpha)]`
+  has nominal coverage `1 - 2*alpha`, matching level-`alpha` TOST equivalence).
+- Thresholds are symmetric on the relative-change scale (`1 - min_effect_ratio`
+  and `1 + min_effect_ratio`); note that on the multiplicative ratio scale a
+  `0.5x` reduction (`-50%`) and `2.0x` slowdown (`+100%`) have different
+  `min_effect_ratio` magnitudes.
+- Fails closed on `.unset` fields, invalid or unrepresentable `alpha`
+  (`1.0 - 0.5 * alpha >= 1.0`), `min_effect_ratio` outside `[0.0, 1.0)`,
+  invalid seed, resamples outside `[100, max_bootstrap_resamples]`, work cap
+  exceeded, empty inputs (`err_empty_samples`), unequal lengths
+  (`err_length_mismatch = 50212`), `n < 2` (`err_insufficient_samples`),
+  non-finite inputs (`err_nan_or_inf`), any `x <= 0.0` (`err_non_positive_sample = 50213`),
+  or non-finite/non-positive intermediate ratios or exponents (`err_overflow`).
+- Uses direct `math.log(b / a)` with log-subtraction overflow fallback for
+  `.geometric_mean_of_ratios` (avoiding rounding drift at exact threshold
+  boundaries such as `90/100` vs `0.90`) and max-scaled Neumaier compensated
+  summation for `.ratio_of_means` (preserving exact subnormal ratios down to
+  `5e-324` and preventing overflow up to `1e308`).
+
+## 6. Holm-Bonferroni Multiple-Testing Correction
+
+Applies the step-down Holm-Bonferroni procedure over the full family of `m`
+hypotheses with zero-based rank `k in 0..m-1`:
+`p_adj[k] = min(1.0, max(p_adj[k - 1], f64(m - k) * p_(k)))`.
+
+```v
+pub struct HolmConfig {
+pub:
+	alpha            f64 // strictly in (0.0, 0.5)
+	min_effect_ratio f64 // finite >= 0.0
+}
+
+pub struct HolmEntry {
+pub:
+	original_index          int
+	sorted_rank             int  // 0-based rank k after stable ascending sort on (p_value, original_index)
+	raw_p_value             f64
+	adjusted_p_value        f64
+	statistically_rejected  bool // adjusted_p_value < alpha
+	has_effect              bool
+	abs_rel_change          f64  // |rel_changes[i]| when has_effect is true
+	practically_relevant    bool // has_effect && abs_rel_change > min_effect_ratio
+	practically_significant bool // statistically_rejected && practically_relevant
+	valid                   bool
+}
+
+pub struct HolmSummary {
+pub:
+	family_size                   int
+	alpha                         f64
+	has_effects                   bool
+	min_effect_ratio              f64
+	statistically_rejected_count  int
+	practically_significant_count int
+	valid                         bool
+}
+
+pub fn holm_bonferroni_into(p_values []f64, alpha f64, mut dst []HolmEntry) !HolmSummary
+pub fn holm_bonferroni_with_effects_into(p_values []f64, rel_changes []f64, cfg HolmConfig, mut dst []HolmEntry) !HolmSummary
+```
+
+**Invariants:**
+- **Fail-closed & error-atomic:** validates `alpha in (0.0, 0.5)`,
+  `min_effect_ratio >= 0.0`, `m in [1, max_analysis_samples]`,
+  `rel_changes.len == m` (`err_length_mismatch`), `dst.len >= m`
+  (`err_buffer_too_small`), every `p_values[i]` finite (`err_nan_or_inf`) and
+  in `[0.0, 1.0]` (`err_invalid_p_value = 50214`), and every `rel_changes[i]`
+  finite before mutating `dst`.
+- **Signed relative-change units:** `rel_changes` MUST contain signed relative
+  changes (`B / A - 1`, such as `ComparisonStats.rel_change` or
+  `PairedRatioResult.rel_change`, centered at `0.0`), never raw `B / A` ratios
+  centered at `1.0`. Valid `p_values` come from `welch_t_test`,
+  `mann_whitney_u`, or externally computed paired hypothesis tests across the
+  full comparison family.
+- **Deterministic tie handling:** sorts `(p_values[i], i)` lexicographically so
+  ties receive deterministic `sorted_rank` and identical `adjusted_p_value` via
+  the monotone cumulative maximum, then writes each entry back to `dst[i]`.
+- **Full-family preservation:** `holm_bonferroni_with_effects_into` computes
+  Holm adjustment across all `m` hypotheses first and evaluates
+  `|rel_changes[i]| > min_effect_ratio` separately—never retroactively
+  shrinking `m` based on observed effect sizes.

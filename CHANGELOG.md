@@ -4,6 +4,41 @@ All notable changes to `radoxv/bench` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.0
+
+- **Root `bench` (`runner.v`):** add randomized, balanced paired A/B block
+  execution (`run_paired`, `PairedOrderPolicy`, `PairedBlockOrder`,
+  `PairedWarmupScope`, `PairedRunConfig`, `PairedBlockRecord`,
+  `PairedRunReport`) driven deterministically by `check.Seed`, recording block
+  index, AB/BA execution order, corpus and variant identity, strictly
+  separating warmup from measured timing/counters/allocations, checking
+  duration budgets between every slot, enforcing same-host
+  environment/unit/clock parity, and providing error-atomic,
+  overlap-checked `copy_paired_metric_into` plus idempotent `destroy()`.
+- **`bench.analysis` (`analysis/compare.v`, `analysis/analysis.v`):** add
+  deterministic paired bootstrap ratio analysis (`compare_paired_ratios`,
+  `PairedRatioEstimator`, `RatioIntervalSemantics`, `PairedRatioConfig`,
+  `PairedRatioResult`) distinguishing four explicit estimands
+  (`.geometric_mean_of_ratios`, `.median_of_ratios`, `.ratio_of_medians`,
+  `.ratio_of_means`), using overflow-safe direct log-ratios and scaled
+  compensated summation (preserving subnormal precision), unambiguously
+  separating two-sided `(1 - alpha)` equal-tailed CI endpoints
+  (`[q(alpha/2), q(1 - alpha/2)]`) from one-sided `(1 - alpha)` bounds
+  (`q(alpha)`, `q(1 - alpha)`) with explicit `has_interval` availability, and
+  failing closed on length mismatches (`err_length_mismatch = 50212`),
+  non-positive samples (`err_non_positive_sample = 50213`), non-finite values,
+  unrepresentable `alpha`, and intermediate overflows.
+- **`bench.analysis` (`analysis/compare.v`):** add step-down Holm-Bonferroni
+  multiple-testing correction (`holm_bonferroni_into`,
+  `holm_bonferroni_with_effects_into`, `HolmConfig`, `HolmEntry`,
+  `HolmSummary`) with zero-based `k`, stable deterministic tie handling,
+  monotone cumulative maximum clamped to `1.0`, original-index restoration,
+  fail-closed `p`-value validation (`err_invalid_p_value = 50214`), and
+  separate practical-effect gating on signed relative changes (`rel_changes`)
+  without shrinking family size `m`.
+- **CI & Release:** sync ecosystem dependency pins in `.github/workflows/ci.yml`
+  and enable `attach_drift_evidence: true` in `.github/workflows/release.yml`.
+
 ## 0.2.0
 
 - **`bench.counters`:** add pure-V process memory telemetry (`counters/rss.v`:

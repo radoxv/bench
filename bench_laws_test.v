@@ -362,3 +362,231 @@ fn test_law_quality_equivalence_gating() {
 	rc.destroy()
 	mclk.destroy()
 }
+
+struct DriftWorkState {
+mut:
+	clk           clock.ManualClock
+	slot          i64
+	base_cost_ns  i64
+	cand_cost_ns  i64
+	drift_ns_slot i64
+	alt_jitter_ns i64
+}
+
+fn drift_work_a(mut b Bencher, ud voidptr) ! {
+	mut st := unsafe { &DriftWorkState(ud) }
+	jitter := if (st.slot & 1) == 0 { st.alt_jitter_ns } else { -st.alt_jitter_ns }
+	step := st.base_cost_ns + st.drift_ns_slot * st.slot + jitter
+	st.slot++
+	for _ in 0 .. int(b.iters()) {
+		st.clk.advance(time.Duration(step))!
+	}
+	b.keep_u64(u64(step))
+	b.set_quality_passed(true)
+}
+
+fn drift_work_b(mut b Bencher, ud voidptr) ! {
+	mut st := unsafe { &DriftWorkState(ud) }
+	jitter := if (st.slot & 1) == 0 { st.alt_jitter_ns } else { -st.alt_jitter_ns }
+	step := st.cand_cost_ns + st.drift_ns_slot * st.slot + jitter
+	st.slot++
+	for _ in 0 .. int(b.iters()) {
+		st.clk.advance(time.Duration(step))!
+	}
+	b.keep_u64(u64(step))
+	b.set_quality_passed(true)
+}
+
+fn test_law_run_paired_linear_drift_cancellation_and_aa_control() {
+	wall := clock.parse('2026-01-01T00:00:00Z') or { panic(err) }
+	mut mclk := clock.new_manual_clock(wall, 1000) or { panic(err) }
+	defer {
+		mclk.destroy()
+	}
+	clk_src := mclk.monotonic_source() or { panic(err) }
+	env := capture_environment(EnvironmentConfig{
+		os_label:        'linux'
+		toolchain_label: 'v-gcc'
+		memory_mode:     compiled_memory_mode()
+		build_profile:   .release_prod
+		clock_kind:      .manual_virtual
+		machine_tag:     'law-paired-host'
+	}) or { panic(err) }
+	unit := new_functional_unit(1, 'op') or { panic(err) }
+	scfg := analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .tukey_iqr
+		trim_fraction:   0.0
+	}
+
+	// 1. A/A control under linear drift (+50 ns per execution slot, n = 12 blocks):
+	// Sequential execution suffers +600 ns mean bias, whereas balanced randomized AB/BA
+	// cancels linear drift identically to 0.0 on mean(B - A).
+	mut st_seq := &DriftWorkState{
+		clk:           mclk
+		base_cost_ns:  1000
+		cand_cost_ns:  1000
+		drift_ns_slot: 50
+	}
+	defer {
+		unsafe { free(st_seq) }
+	}
+	ca_seq := new_case(CaseConfig{
+		name:       'aa.seq.a'
+		unit:       unit
+		env:        env
+		func:       drift_work_a
+		hook_scope: .none
+		user_data:  voidptr(st_seq)
+	}) or { panic(err) }
+	cb_seq := new_case(CaseConfig{
+		name:       'aa.seq.b'
+		unit:       unit
+		env:        env
+		func:       drift_work_b
+		hook_scope: .none
+		user_data:  voidptr(st_seq)
+	}) or { panic(err) }
+	rcfg := RunConfig{
+		clock:                 clk_src
+		warmup_policy:         .disabled
+		batch_policy:          .fixed_iters
+		iters_per_sample:      1
+		sample_count:          12
+		max_total_duration_ns: 1_000_000_000
+		overhead_policy:       .disabled
+		summary_config:        scfg
+		quality_policy:        .require_pass
+		counter_policy:        .disabled
+		alloc_policy:          .disabled
+	}
+	mut rep_seq_a := run(ca_seq, rcfg) or { panic(err) }
+	mut rep_seq_b := run(cb_seq, rcfg) or { panic(err) }
+	seq_bias := rep_seq_b.ns_per_op_summary.mean - rep_seq_a.ns_per_op_summary.mean
+	assert math.abs(seq_bias - 600.0) < 1e-9
+	rep_seq_a.destroy()
+	rep_seq_b.destroy()
+
+	mut st_pair := &DriftWorkState{
+		clk:           mclk
+		base_cost_ns:  1000
+		cand_cost_ns:  1000
+		drift_ns_slot: 50
+	}
+	defer {
+		unsafe { free(st_pair) }
+	}
+	ca_pair := new_case(CaseConfig{
+		name:       'aa.pair.a'
+		unit:       unit
+		env:        env
+		func:       drift_work_a
+		hook_scope: .none
+		user_data:  voidptr(st_pair)
+	}) or { panic(err) }
+	cb_pair := new_case(CaseConfig{
+		name:       'aa.pair.b'
+		unit:       unit
+		env:        env
+		func:       drift_work_b
+		hook_scope: .none
+		user_data:  voidptr(st_pair)
+	}) or { panic(err) }
+	seed := check.new_seed(2026, 68, .xoshiro256ss_v1) or { panic(err) }
+	mut paired_aa := run_paired(ca_pair, cb_pair, PairedRunConfig{
+		corpus_id:    'corpus.aa.drift'
+		seed:         seed
+		order_policy: .balanced_randomized
+		warmup_scope: .disabled
+		env_policy:   .strict_identical
+		run_config:   rcfg
+	}) or { panic(err) }
+	defer {
+		paired_aa.destroy()
+	}
+	mut base_aa := []f64{len: 12, cap: 12}
+	mut cand_aa := []f64{len: 12, cap: 12}
+	defer {
+		unsafe {
+			base_aa.free()
+			cand_aa.free()
+		}
+	}
+	_ = paired_aa.copy_paired_metric_into(.ns_per_op, mut base_aa, mut cand_aa) or { panic(err) }
+	mut diff_sum := 0.0
+	for i := 0; i < 12; i++ {
+		diff_sum += cand_aa[i] - base_aa[i]
+	}
+	assert math.abs(diff_sum / 12.0) < 1e-12
+	aa_ratio := analysis.compare_paired_ratios(base_aa, cand_aa, analysis.PairedRatioConfig{
+		direction:           .lower_is_better
+		estimator:           .geometric_mean_of_ratios
+		interval_semantics:  .two_sided_equal_tailed
+		quantile_method:     .linear_r7
+		alpha:               0.05
+		min_effect_ratio:    0.05
+		min_samples:         6
+		bootstrap_seed:      seed
+		bootstrap_resamples: 300
+	}) or { panic(err) }
+	assert aa_ratio.verdict == .no_change
+	assert math.abs(aa_ratio.ratio_estimate - 1.0) < 0.005
+
+	// 2. End-to-end A/B 25% speedup under severe linear drift (+80 ns/slot) + alternating jitter:
+	// Paired AB/BA + compare_paired_ratios cleanly detects .improved with upper bound < 0.90.
+	mut st_ab := &DriftWorkState{
+		clk:           mclk
+		base_cost_ns:  4000
+		cand_cost_ns:  3000
+		drift_ns_slot: 80
+		alt_jitter_ns: 10
+	}
+	defer {
+		unsafe { free(st_ab) }
+	}
+	ca_ab := new_case(CaseConfig{
+		name:       'ab.base'
+		unit:       unit
+		env:        env
+		func:       drift_work_a
+		hook_scope: .none
+		user_data:  voidptr(st_ab)
+	}) or { panic(err) }
+	cb_ab := new_case(CaseConfig{
+		name:       'ab.cand'
+		unit:       unit
+		env:        env
+		func:       drift_work_b
+		hook_scope: .none
+		user_data:  voidptr(st_ab)
+	}) or { panic(err) }
+	mut paired_ab := run_paired(ca_ab, cb_ab, PairedRunConfig{
+		corpus_id:    'corpus.ab.speedup'
+		seed:         seed
+		order_policy: .balanced_randomized
+		warmup_scope: .once_before_blocks
+		env_policy:   .strict_identical
+		run_config:   RunConfig{
+			...rcfg
+			warmup_policy: .fixed_iters
+			warmup_iters:  2
+		}
+	}) or { panic(err) }
+	defer {
+		paired_ab.destroy()
+	}
+	_ = paired_ab.copy_paired_metric_into(.ns_per_op, mut base_aa, mut cand_aa) or { panic(err) }
+	ab_ratio := analysis.compare_paired_ratios(base_aa, cand_aa, analysis.PairedRatioConfig{
+		direction:           .lower_is_better
+		estimator:           .geometric_mean_of_ratios
+		interval_semantics:  .two_sided_equal_tailed
+		quantile_method:     .linear_r7
+		alpha:               0.05
+		min_effect_ratio:    0.10
+		min_samples:         6
+		bootstrap_seed:      seed
+		bootstrap_resamples: 300
+	}) or { panic(err) }
+	assert ab_ratio.verdict == .improved
+	assert ab_ratio.two_sided_ci.upper < 0.90
+}

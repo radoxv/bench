@@ -1332,3 +1332,730 @@ fn test_fixed_duration_warmup_and_overhead_clamp_to_zero() {
 	rep_oc.destroy()
 	mclk.destroy()
 }
+
+struct PairedOrderLog {
+mut:
+	clk           clock.ManualClock
+	alloc_tracker &counters.AllocTracker = unsafe { nil }
+	counter_state &CustomCounterState    = unsafe { nil }
+	base_step_ns  i64
+	cand_step_ns  i64
+	base_alloc    u64
+	cand_alloc    u64
+	base_ticks    u64
+	cand_ticks    u64
+	events        []int
+	base_calls    int
+	cand_calls    int
+	base_setups   int
+	base_teardown int
+	cand_setups   int
+	cand_teardown int
+	fail_cand_set bool
+	fail_cand_at  int
+	pass_cand_q   bool = true
+}
+
+fn paired_work_base(mut b Bencher, ud voidptr) ! {
+	mut st := unsafe { &PairedOrderLog(ud) }
+	st.base_calls++
+	if st.events.len < st.events.cap {
+		st.events << 0
+	}
+	mut acc := u64(0)
+	for i := u64(0); i < b.iters(); i++ {
+		acc += black_box_u64(i + 1)
+		st.clk.advance(time.Duration(st.base_step_ns))!
+		if st.counter_state != unsafe { nil } && st.base_ticks > 0 {
+			st.counter_state.val += st.base_ticks
+		}
+		if st.alloc_tracker != unsafe { nil } && st.base_alloc > 0 {
+			st.alloc_tracker.record_alloc(st.base_alloc)!
+			st.alloc_tracker.record_free(st.base_alloc)!
+		}
+	}
+	b.keep_u64(acc)
+	b.set_output_digest(0x1111)
+	b.set_quality_score(1.0)!
+	b.set_quality_passed(true)
+}
+
+fn paired_work_cand(mut b Bencher, ud voidptr) ! {
+	mut st := unsafe { &PairedOrderLog(ud) }
+	st.cand_calls++
+	if st.fail_cand_at > 0 && st.cand_calls == st.fail_cand_at {
+		return errors.new_literal(99010, .conflict, 'synthetic candidate failure')
+	}
+	if st.events.len < st.events.cap {
+		st.events << 1
+	}
+	mut acc := u64(0)
+	for i := u64(0); i < b.iters(); i++ {
+		acc += black_box_u64(i + 2)
+		st.clk.advance(time.Duration(st.cand_step_ns))!
+		if st.counter_state != unsafe { nil } && st.cand_ticks > 0 {
+			st.counter_state.val += st.cand_ticks
+		}
+		if st.alloc_tracker != unsafe { nil } && st.cand_alloc > 0 {
+			st.alloc_tracker.record_alloc(st.cand_alloc)!
+			st.alloc_tracker.record_free(st.cand_alloc)!
+		}
+	}
+	b.keep_u64(acc)
+	b.set_output_digest(0x1111)
+	b.set_quality_score(1.0)!
+	b.set_quality_passed(st.pass_cand_q)
+}
+
+fn custom_read_passive(_ counters.CounterKind, ud voidptr) counters.CounterReadRaw {
+	mut st := unsafe { &CustomCounterState(ud) }
+	t := st.val * 10 + 1000
+	return counters.CounterReadRaw{
+		raw_value:       st.val
+		time_enabled_ns: t
+		time_running_ns: t
+		availability:    .available
+	}
+}
+
+fn paired_setup_base(ud voidptr) ! {
+	mut st := unsafe { &PairedOrderLog(ud) }
+	st.base_setups++
+}
+
+fn paired_teardown_base(ud voidptr) {
+	mut st := unsafe { &PairedOrderLog(ud) }
+	st.base_teardown++
+}
+
+fn paired_setup_cand(ud voidptr) ! {
+	mut st := unsafe { &PairedOrderLog(ud) }
+	st.cand_setups++
+	if st.fail_cand_set {
+		return errors.new_literal(99011, .conflict, 'candidate setup failure')
+	}
+}
+
+fn paired_teardown_cand(ud voidptr) {
+	mut st := unsafe { &PairedOrderLog(ud) }
+	st.cand_teardown++
+}
+
+fn test_run_paired_balanced_warmup_counters_alloc_and_destroy() {
+	wall := clock.parse('2026-01-01T00:00:00Z') or { panic(err) }
+	mut mclk := clock.new_manual_clock(wall, 1000) or { panic(err) }
+	defer {
+		mclk.destroy()
+	}
+	clk_src := mclk.monotonic_source() or { panic(err) }
+	env := make_manual_env(.manual_virtual)
+	unit := new_byte_functional_unit(1, 32, 'op') or { panic(err) }
+
+	mut cs_st := &CustomCounterState{}
+	defer {
+		unsafe { free(cs_st) }
+	}
+	mut specs := []counters.CounterSpec{len: 1, cap: 1, init: counters.CounterSpec{
+		kind:        .cpu_cycles
+		bit_width:   64
+		wrap_policy: .reject_backward
+	}}
+	mut cs := counters.open(counters.CounterSetConfig{
+		backend:      .custom_provider
+		open_policy:  .require_all
+		specs:        specs
+		custom_open:  custom_open_ok
+		custom_read:  custom_read_passive
+		custom_close: custom_close_noop
+		user_data:    voidptr(cs_st)
+	}) or { panic(err) }
+	unsafe { specs.free() }
+	defer {
+		cs.destroy()
+	}
+
+	mut tr := counters.new_alloc_tracker() or { panic(err) }
+	mut st := &PairedOrderLog{
+		clk:           mclk
+		alloc_tracker: &tr
+		counter_state: cs_st
+		base_step_ns:  200
+		cand_step_ns:  100
+		base_alloc:    64
+		cand_alloc:    32
+		base_ticks:    7
+		cand_ticks:    3
+		events:        []int{cap: 128}
+	}
+	defer {
+		unsafe {
+			st.events.free()
+			free(st)
+		}
+	}
+
+	c_base := new_case(CaseConfig{
+		name:       'variant.baseline'
+		unit:       unit
+		env:        env
+		func:       paired_work_base
+		hook_scope: .none
+		user_data:  voidptr(st)
+	}) or { panic(err) }
+	c_cand := new_case(CaseConfig{
+		name:       'variant.candidate'
+		unit:       unit
+		env:        env
+		func:       paired_work_cand
+		hook_scope: .none
+		user_data:  voidptr(st)
+	}) or { panic(err) }
+
+	seed := check.new_seed(42, 7, .xoshiro256ss_v1) or { panic(err) }
+	pcfg := PairedRunConfig{
+		corpus_id:    'corpus.small-64k'
+		seed:         seed
+		order_policy: .balanced_randomized
+		warmup_scope: .per_block
+		env_policy:   .strict_identical
+		run_config:   RunConfig{
+			clock:                 clk_src
+			warmup_policy:         .fixed_iters
+			warmup_iters:          2
+			batch_policy:          .target_sample_ns
+			target_sample_ns:      800
+			min_iters_per_sample:  1
+			max_iters_per_sample:  16
+			sample_count:          8
+			max_total_duration_ns: 1_000_000_000
+			overhead_policy:       .measure_only
+			overhead_samples:      3
+			summary_config:        default_summary_cfg()
+			quality_policy:        .require_pass
+			counter_policy:        .attach_required
+			counter_set:           &cs
+			alloc_policy:          .attach_tracker
+			alloc_tracker:         &tr
+		}
+	}
+
+	mut rep1 := run_paired(c_base, c_cand, pcfg) or { panic(err) }
+	assert rep1.is_valid()
+	assert rep1.block_count() == 8
+	assert rep1.ab_block_count == 4
+	assert rep1.ba_block_count == 4
+	assert rep1.corpus_id.equals_str('corpus.small-64k')
+	assert rep1.baseline_name.equals_str('variant.baseline')
+	assert rep1.candidate_name.equals_str('variant.candidate')
+	assert rep1.baseline_warmup_iters_executed == 16
+	assert rep1.candidate_warmup_iters_executed == 16
+	assert rep1.baseline_calibrated_iters == 4
+	assert rep1.candidate_calibrated_iters == 8
+	assert rep1.baseline_ns_per_op_summary.p50 == 200.0
+	assert rep1.candidate_ns_per_op_summary.p50 == 100.0
+	assert rep1.baseline_alloc_bytes_summary.p50 == 64.0
+	assert rep1.candidate_alloc_bytes_summary.p50 == 32.0
+	assert rep1.baseline_quality.passed && rep1.candidate_quality.passed
+	assert rep1.has_counters
+	assert rep1.blocks_view().len == 8
+
+	for i := 0; i < 8; i++ {
+		blk := rep1.block_at(i) or { panic(err) }
+		assert blk.valid && blk.block_index == i
+		assert blk.corpus_id.equals_str('corpus.small-64k')
+		assert blk.baseline_variant.equals_str('variant.baseline')
+		assert blk.candidate_variant.equals_str('variant.candidate')
+		if blk.order == .ab {
+			assert blk.baseline_exec_position == 0 && blk.candidate_exec_position == 1
+			assert blk.first_variant.equals_str('variant.baseline')
+			assert blk.second_variant.equals_str('variant.candidate')
+		} else {
+			assert blk.order == .ba
+			assert blk.baseline_exec_position == 1 && blk.candidate_exec_position == 0
+			assert blk.first_variant.equals_str('variant.candidate')
+			assert blk.second_variant.equals_str('variant.baseline')
+		}
+		sb := rep1.baseline_sample_at(i) or { panic(err) }
+		sc := rep1.candidate_sample_at(i) or { panic(err) }
+		assert (sb.ns_per_op() or { panic(err) }) == 200.0
+		assert (sc.ns_per_op() or { panic(err) }) == 100.0
+		// Counter deltas reflect ONLY measured iterations (4*7=28 base, 8*3=24 cand),
+		// proving warmup counter ticks are strictly excluded from measurement.
+		db := rep1.baseline_counter_delta_at(i) or { panic(err) }
+		dc := rep1.candidate_counter_delta_at(i) or { panic(err) }
+		assert (db.at(0) or { panic(err) }).raw_delta == 28
+		assert (dc.at(0) or { panic(err) }).raw_delta == 24
+	}
+
+	// Verify randomization is genuinely non-trivial (not unshuffled AB..BA) AND actual
+	// execution trace matches recorded block order!
+	mut is_unshuffled := true
+	for i := 0; i < 8; i++ {
+		blk := rep1.block_at(i) or { panic(err) }
+		expected_unshuf := if i < 4 { PairedBlockOrder.ab } else { PairedBlockOrder.ba }
+		if blk.order != expected_unshuf {
+			is_unshuffled = false
+		}
+	}
+	assert !is_unshuffled
+
+	// Trace check with fixed_iters + disabled warmup: events must match [first, second] per block.
+	st.events.clear()
+	mut rep_trace := run_paired(c_base, c_cand, PairedRunConfig{
+		...pcfg
+		warmup_scope: .disabled
+		run_config:   RunConfig{
+			...pcfg.run_config
+			warmup_policy:        .disabled
+			warmup_iters:         0
+			batch_policy:         .fixed_iters
+			iters_per_sample:     2
+			target_sample_ns:     0
+			min_iters_per_sample: 0
+			max_iters_per_sample: 0
+			overhead_policy:      .disabled
+			overhead_samples:     0
+		}
+	}) or { panic(err) }
+	assert st.events.len == 16
+	for i := 0; i < 8; i++ {
+		blk := rep_trace.block_at(i) or { panic(err) }
+		if blk.order == .ab {
+			assert st.events[2 * i] == 0 && st.events[2 * i + 1] == 1
+		} else {
+			assert st.events[2 * i] == 1 && st.events[2 * i + 1] == 0
+		}
+	}
+	rep_trace.destroy()
+
+	// Reproducibility: identical seed yields identical AB/BA block sequence; distinct seed differs.
+	mut rep2 := run_paired(c_base, c_cand, pcfg) or { panic(err) }
+	seed_alt := check.new_seed(999, 13, .xoshiro256ss_v1) or { panic(err) }
+	mut rep_alt := run_paired(c_base, c_cand, PairedRunConfig{
+		...pcfg
+		seed: seed_alt
+	}) or { panic(err) }
+	mut any_diff := false
+	for i := 0; i < 8; i++ {
+		b1 := rep1.block_at(i) or { panic(err) }
+		b2 := rep2.block_at(i) or { panic(err) }
+		ba := rep_alt.block_at(i) or { panic(err) }
+		assert b1.order == b2.order
+		if b1.order != ba.order {
+			any_diff = true
+		}
+	}
+	assert any_diff
+	rep2.destroy()
+	rep_alt.destroy()
+
+	// copy_paired_metric_into rejects aliased destination buffers and preserves error atomicity.
+	mut alias_buf := []f64{len: 8, cap: 8, init: 3.0}
+	defer {
+		unsafe { alias_buf.free() }
+	}
+	mut alias_view := unsafe { alias_buf[..8] }
+	if _ := rep1.copy_paired_metric_into(.ns_per_op, mut alias_buf, mut alias_view) {
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+	assert alias_buf[0] == 3.0
+
+	// copy_paired_metric_into error atomicity and exact copy.
+	mut small_b := [7.0, 8.0]
+	mut ok_c := []f64{len: 8, cap: 8, init: 9.0}
+	defer {
+		unsafe {
+			small_b.free()
+			ok_c.free()
+		}
+	}
+	if _ := rep1.copy_paired_metric_into(.ns_per_op, mut small_b, mut ok_c) {
+		assert false
+	} else {
+		assert err.code() == err_buffer_too_small
+		errors.destroy_error(err)
+	}
+	assert small_b[0] == 7.0 && ok_c[0] == 9.0
+
+	mut out_b := []f64{len: 8, cap: 8}
+	mut out_c := []f64{len: 8, cap: 8}
+	defer {
+		unsafe {
+			out_b.free()
+			out_c.free()
+		}
+	}
+	copied := rep1.copy_paired_metric_into(.ns_per_op, mut out_b, mut out_c) or { panic(err) }
+	assert copied == 8
+	assert out_b[0] == 200.0 && out_c[0] == 100.0
+
+	// Idempotent destroy() and fail-closed post-destroy accessors.
+	rep1.destroy()
+	rep1.destroy()
+	assert !rep1.is_valid()
+	assert rep1.block_count() == 0
+	assert rep1.blocks_view().len == 0
+	if _ := rep1.block_at(0) {
+		assert false
+	} else {
+		assert err.code() == err_uninitialized
+		errors.destroy_error(err)
+	}
+}
+
+fn test_run_paired_fail_closed_and_teardown_on_error() {
+	wall := clock.parse('2026-01-01T00:00:00Z') or { panic(err) }
+	mut mclk := clock.new_manual_clock(wall, 1000) or { panic(err) }
+	defer {
+		mclk.destroy()
+	}
+	clk_src := mclk.monotonic_source() or { panic(err) }
+	env_a := make_manual_env(.manual_virtual)
+	env_b := capture_environment(EnvironmentConfig{
+		os_label:        'linux'
+		toolchain_label: 'v-gcc'
+		memory_mode:     compiled_memory_mode()
+		build_profile:   .release_prod
+		clock_kind:      .manual_virtual
+		machine_tag:     'other-host'
+	}) or { panic(err) }
+	unit_a := new_functional_unit(1, 'op') or { panic(err) }
+	unit_b := new_byte_functional_unit(1, 64, 'pkt') or { panic(err) }
+
+	mut st := &PairedOrderLog{
+		clk:          mclk
+		base_step_ns: 100
+		cand_step_ns: 100
+		events:       []int{cap: 32}
+	}
+	defer {
+		unsafe {
+			st.events.free()
+			free(st)
+		}
+	}
+	c_a := new_case(CaseConfig{
+		name:       'a'
+		unit:       unit_a
+		env:        env_a
+		func:       paired_work_base
+		setup:      paired_setup_base
+		teardown:   paired_teardown_base
+		hook_scope: .once_per_run
+		user_data:  voidptr(st)
+	}) or { panic(err) }
+	c_b := new_case(CaseConfig{
+		name:       'b'
+		unit:       unit_a
+		env:        env_a
+		func:       paired_work_cand
+		setup:      paired_setup_cand
+		teardown:   paired_teardown_cand
+		hook_scope: .once_per_run
+		user_data:  voidptr(st)
+	}) or { panic(err) }
+	c_env_mismatch := new_case(CaseConfig{
+		name:       'b.env'
+		unit:       unit_a
+		env:        env_b
+		func:       paired_work_cand
+		hook_scope: .none
+		user_data:  voidptr(st)
+	}) or { panic(err) }
+	c_unit_mismatch := new_case(CaseConfig{
+		name:       'b.unit'
+		unit:       unit_b
+		env:        env_a
+		func:       paired_work_cand
+		hook_scope: .none
+		user_data:  voidptr(st)
+	}) or { panic(err) }
+
+	seed := check.new_seed(9, 10, .xoshiro256ss_v1) or { panic(err) }
+	base_rcfg := RunConfig{
+		clock:                 clk_src
+		warmup_policy:         .disabled
+		batch_policy:          .fixed_iters
+		iters_per_sample:      1
+		sample_count:          4
+		max_total_duration_ns: 1_000_000
+		overhead_policy:       .disabled
+		summary_config:        default_summary_cfg()
+		quality_policy:        .disabled
+		counter_policy:        .disabled
+		alloc_policy:          .disabled
+	}
+	good_pcfg := PairedRunConfig{
+		corpus_id:    'corpus.v1'
+		seed:         seed
+		order_policy: .balanced_randomized
+		warmup_scope: .disabled
+		env_policy:   .strict_identical
+		run_config:   base_rcfg
+	}
+
+	// Empty corpus_id
+	if mut r := run_paired(c_a, c_b, PairedRunConfig{
+		...good_pcfg
+		corpus_id: ''
+	}) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Invalid seed
+	if mut r := run_paired(c_a, c_b, PairedRunConfig{
+		...good_pcfg
+		seed: check.Seed{}
+	}) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Unset order_policy / warmup_scope / env_policy, warmup mismatch, and allow_cross_machine rejected
+	if mut r := run_paired(c_a, c_b, PairedRunConfig{
+		...good_pcfg
+		order_policy: .unset
+	}) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut r := run_paired(c_a, c_b, PairedRunConfig{
+		...good_pcfg
+		warmup_scope: .unset
+	}) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut r := run_paired(c_a, c_b, PairedRunConfig{
+		...good_pcfg
+		env_policy: .unset
+	}) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut r := run_paired(c_a, c_b, PairedRunConfig{
+		...good_pcfg
+		env_policy: .allow_cross_machine
+	}) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if mut r := run_paired(c_a, c_b, PairedRunConfig{
+		...good_pcfg
+		warmup_scope: .per_block
+	}) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Odd sample_count rejected for .balanced_randomized, accepted for .independent_coin
+	odd_rcfg := RunConfig{
+		...base_rcfg
+		sample_count: 5
+	}
+	if mut r := run_paired(c_a, c_b, PairedRunConfig{
+		...good_pcfg
+		run_config: odd_rcfg
+	}) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+	mut rep_coin := run_paired(c_a, c_b, PairedRunConfig{
+		...good_pcfg
+		order_policy: .independent_coin
+		run_config:   odd_rcfg
+	}) or { panic(err) }
+	assert rep_coin.block_count() == 5
+	assert rep_coin.ab_block_count + rep_coin.ba_block_count == 5
+	rep_coin.destroy()
+
+	// Env and unit mismatches fail closed
+	if mut r := run_paired(c_a, c_env_mismatch, good_pcfg) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_environment_mismatch
+		errors.destroy_error(err)
+	}
+	if mut r := run_paired(c_a, c_unit_mismatch, good_pcfg) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_unit_mismatch
+		errors.destroy_error(err)
+	}
+
+	// Candidate setup failure still runs baseline teardown once.
+	st.base_setups = 0
+	st.base_teardown = 0
+	st.cand_setups = 0
+	st.cand_teardown = 0
+	st.fail_cand_set = true
+	if mut r := run_paired(c_a, c_b, good_pcfg) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_workload_failed
+		errors.destroy_error(err)
+	}
+	assert st.base_setups == 1 && st.base_teardown == 1
+	assert st.cand_setups == 1 && st.cand_teardown == 0
+
+	// Mid-run workload failure runs both teardowns cleanly.
+	st.fail_cand_set = false
+	st.base_setups = 0
+	st.base_teardown = 0
+	st.cand_setups = 0
+	st.cand_teardown = 0
+	st.cand_calls = 0
+	st.fail_cand_at = 2
+	if mut r := run_paired(c_a, c_b, good_pcfg) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_workload_failed
+		errors.destroy_error(err)
+	}
+	assert st.base_setups == 1 && st.base_teardown == 1
+	assert st.cand_setups == 1 && st.cand_teardown == 1
+
+	// Budget check between slots inside block 0: slot 0 advances 200 ns > max 150 ns,
+	// so slot 1 MUST NOT execute (even if slot 1 would fail), for both AB and BA seeds.
+	st.fail_cand_at = 0
+	st.base_step_ns = 200
+	st.cand_step_ns = 200
+	budget_seeds := [
+		check.new_seed(1, 1, .xoshiro256ss_v1) or { panic(err) },
+		check.new_seed(2, 2, .xoshiro256ss_v1) or { panic(err) },
+		check.new_seed(3, 3, .xoshiro256ss_v1) or { panic(err) },
+		check.new_seed(4, 4, .xoshiro256ss_v1) or { panic(err) },
+	]!
+	mut saw_ab_budget := false
+	mut saw_ba_budget := false
+	for b_idx := 0; b_idx < budget_seeds.len; b_idx++ {
+		st.base_calls = 0
+		st.cand_calls = 0
+		if mut r := run_paired(c_a, c_b, PairedRunConfig{
+			...good_pcfg
+			seed:       budget_seeds[b_idx]
+			run_config: RunConfig{
+				...base_rcfg
+				max_total_duration_ns: 150
+			}
+		}) {
+			r.destroy()
+			assert false
+		} else {
+			assert err.code() == err_budget_exceeded
+			errors.destroy_error(err)
+		}
+		// Exactly ONE slot ran before budget check stopped slot 1!
+		assert st.base_calls + st.cand_calls == 1
+		if st.base_calls == 1 {
+			saw_ab_budget = true
+		} else {
+			saw_ba_budget = true
+		}
+	}
+	assert saw_ab_budget && saw_ba_budget
+
+	// Quality .require_pass failure + per_sample hooks + attached counters mid-run rollback (LSan path)
+	st.base_step_ns = 50
+	st.cand_step_ns = 50
+	st.pass_cand_q = false
+	st.base_setups = 0
+	st.base_teardown = 0
+	st.cand_setups = 0
+	st.cand_teardown = 0
+	c_a_ps := new_case(CaseConfig{
+		name:       'a.ps'
+		unit:       unit_a
+		env:        env_a
+		func:       paired_work_base
+		setup:      paired_setup_base
+		teardown:   paired_teardown_base
+		hook_scope: .per_sample
+		user_data:  voidptr(st)
+	}) or { panic(err) }
+	c_b_ps := new_case(CaseConfig{
+		name:       'b.ps'
+		unit:       unit_a
+		env:        env_a
+		func:       paired_work_cand
+		setup:      paired_setup_cand
+		teardown:   paired_teardown_cand
+		hook_scope: .per_sample
+		user_data:  voidptr(st)
+	}) or { panic(err) }
+	mut cs_st2 := &CustomCounterState{}
+	defer {
+		unsafe { free(cs_st2) }
+	}
+	mut specs2 := []counters.CounterSpec{len: 1, cap: 1, init: counters.CounterSpec{
+		kind:        .cpu_cycles
+		bit_width:   64
+		wrap_policy: .reject_backward
+	}}
+	mut cs2 := counters.open(counters.CounterSetConfig{
+		backend:      .custom_provider
+		open_policy:  .require_all
+		specs:        specs2
+		custom_open:  custom_open_ok
+		custom_read:  custom_read_ok
+		custom_close: custom_close_noop
+		user_data:    voidptr(cs_st2)
+	}) or { panic(err) }
+	unsafe { specs2.free() }
+	defer {
+		cs2.destroy()
+	}
+	if mut r := run_paired(c_a_ps, c_b_ps, PairedRunConfig{
+		...good_pcfg
+		warmup_scope: .once_before_blocks
+		run_config:   RunConfig{
+			...base_rcfg
+			warmup_policy:      .fixed_duration_ns
+			warmup_duration_ns: 150
+			warmup_max_iters:   20
+			quality_policy:     .require_pass
+			counter_policy:     .attach_required
+			counter_set:        &cs2
+		}
+	}) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_quality_failed
+		errors.destroy_error(err)
+	}
+	assert st.base_setups == st.base_teardown
+	assert st.cand_setups == st.cand_teardown && st.cand_teardown >= 1
+}

@@ -19,10 +19,10 @@ interface boxing), and static-literal `StructuredError` messages (released via
 
 | Category | Public types | Thread-safety | Cleanup under `-gc none` | Copy / sharing rule |
 | --- | --- | --- | --- | --- |
-| **Pure value (0 heap)** | `Label`, `Environment`, `EnvironmentConfig`, `EnvironmentSpec`, `EnvCompatibilityReport`, `FunctionalUnit`, `QualityObservation`, `RunProtocol`, `CompareSeries`, `CaseConfig`, `Case`, `Bencher`, `Sample`, `RunConfig`, `BenchCompareConfig`, `RegressionReport`, `counters.CounterSpec`, `counters.CounterReadRaw`, `counters.CounterSetConfig`, `counters.CounterEntry`, `counters.CounterSnapshot`, `counters.CounterDeltaEntry`, `counters.CounterDelta`, `counters.AllocTracker`, `counters.AllocSnapshot`, `counters.AllocDelta`, `counters.BudgetGaugeSnapshot`, `counters.BudgetGaugeDelta`, `analysis.SummaryConfig`, `analysis.DistributionSummary`, `analysis.ConfidenceInterval`, `analysis.CompareConfig`, `analysis.WelchTestResult`, `analysis.MannWhitneyResult`, `analysis.ComparisonStats` | Value / externally synchronized (no shared mutable state) | None | Freely copyable except `AllocTracker` (single-owner by contract; pass by `&` / `mut` — never fork copies of a live tracker; `reset()` rotates `epoch` so stale snapshots fail `diff_alloc`) |
-| **Borrowed non-owning view** | `RunReport.samples_view()`, `baseline.Baseline.ns_per_op_view()`, `baseline.Baseline.alloc_bytes_view()` | Valid only while owning `RunReport` or `Baseline` is live and not destroyed | Never free borrowed views | Do not outlive owner |
+| **Pure value (0 heap)** | `Label`, `Environment`, `EnvironmentConfig`, `EnvironmentSpec`, `EnvCompatibilityReport`, `FunctionalUnit`, `QualityObservation`, `RunProtocol`, `CompareSeries`, `CaseConfig`, `Case`, `Bencher`, `Sample`, `RunConfig`, `PairedRunConfig`, `PairedBlockRecord`, `BenchCompareConfig`, `RegressionReport`, `counters.CounterSpec`, `counters.CounterReadRaw`, `counters.CounterSetConfig`, `counters.CounterEntry`, `counters.CounterSnapshot`, `counters.CounterDeltaEntry`, `counters.CounterDelta`, `counters.AllocTracker`, `counters.AllocSnapshot`, `counters.AllocDelta`, `counters.BudgetGaugeSnapshot`, `counters.BudgetGaugeDelta`, `analysis.SummaryConfig`, `analysis.DistributionSummary`, `analysis.ConfidenceInterval`, `analysis.CompareConfig`, `analysis.WelchTestResult`, `analysis.MannWhitneyResult`, `analysis.ComparisonStats`, `analysis.PairedRatioConfig`, `analysis.PairedRatioResult`, `analysis.HolmConfig`, `analysis.HolmEntry`, `analysis.HolmSummary` | Value / externally synchronized (no shared mutable state) | None | Freely copyable except `AllocTracker` (single-owner by contract; pass by `&` / `mut` — never fork copies of a live tracker; `reset()` rotates `epoch` so stale snapshots fail `diff_alloc`) |
+| **Borrowed non-owning view** | `RunReport.samples_view()`, `PairedRunReport.blocks_view()`, `baseline.Baseline.ns_per_op_view()`, `baseline.Baseline.alloc_bytes_view()` | Valid only while owning `RunReport`, `PairedRunReport`, or `Baseline` is live and not destroyed | Never free borrowed views | Do not outlive owner |
 | **Single-owner resource handle (OS FDs / custom provider)** | `counters.CounterSet` | Single owner (externally synchronized) | Call `close()` or `destroy()` idempotently | Single owner only; never copy or double-close |
-| **Single-owner heap container** | `bench.RunReport`, `baseline.Baseline` | Single owner (externally synchronized) | Call `destroy()` idempotently | Single owner only; never destroy shallow copies |
+| **Single-owner heap container** | `bench.RunReport`, `bench.PairedRunReport`, `baseline.Baseline` | Single owner (externally synchronized) | Call `destroy()` idempotently | Single owner only; never destroy shallow copies |
 
 ---
 
@@ -95,11 +95,14 @@ closed with `err_buffer_too_small` if `dst.len` is insufficient.
   - `AllocTracker.record_alloc` and `record_free` check `u64` overflow and
     `bytes <= live_bytes` before mutating any field.
   - `CounterSet.open` rolls back all already-opened FDs if `.require_all` fails.
-  - `analysis.classify_outliers_into` validates config, finite inputs, and
-    `dst.len >= samples.len` (`err_buffer_too_small`) before writing to `dst`.
-  - `RunReport.copy_metric_into` validates all samples and `dst.len` before
-    writing to `dst`.
+  - `analysis.classify_outliers_into`, `analysis.holm_bonferroni_into`, and
+    `analysis.holm_bonferroni_with_effects_into` validate config, finite inputs,
+    lengths, and `dst.len` (`err_buffer_too_small`) before writing to `dst`.
+  - `RunReport.copy_metric_into` and `PairedRunReport.copy_paired_metric_into`
+    validate all samples, destination lengths, and non-overlapping buffers before
+    writing to caller destinations.
   - `baseline.encode_into` and `format_*_into` preflight required length and
     validity before writing any byte to `dst`.
-  - `bench.run` validates `Case`, `RunConfig`, clock validity/domain, and
-    attached handles before invoking `setup`, `func`, or reading `CounterSet`.
+  - `bench.run` and `bench.run_paired` validate `Case`, config, clock
+    validity/domain, same-host environment/unit parity, and attached handles
+    before invoking `setup`, `func`, or reading `CounterSet`.

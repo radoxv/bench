@@ -127,7 +127,7 @@ fn validate_bootstrap_params(seed check.Seed, resamples int, total_samples u64) 
 	if resamples < 100 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'bootstrap resamples must be >= 100')
 	}
-	if u64(resamples) * total_samples > max_bootstrap_work {
+	if total_samples > 0 && u64(resamples) > max_bootstrap_work / total_samples {
 		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'bootstrap work exceeds max_bootstrap_work')
 	}
 }
@@ -973,4 +973,702 @@ pub fn compare_samples(baseline []f64, candidate []f64, cfg CompareConfig) !Comp
 		mann_whitney:              mw_res
 		valid:                     true
 	}
+}
+
+pub enum PairedRatioEstimator {
+	unset
+	geometric_mean_of_ratios
+	median_of_ratios
+	ratio_of_medians
+	ratio_of_means
+}
+
+pub enum RatioIntervalSemantics {
+	unset
+	two_sided_equal_tailed
+	one_sided_alpha
+}
+
+pub struct PairedRatioConfig {
+pub:
+	direction           OptimizationDirection
+	estimator           PairedRatioEstimator
+	interval_semantics  RatioIntervalSemantics
+	quantile_method     QuantileMethod
+	alpha               f64
+	min_effect_ratio    f64
+	min_samples         int
+	bootstrap_seed      check.Seed
+	bootstrap_resamples int
+}
+
+pub struct PairedRatioResult {
+pub:
+	verdict               Verdict
+	inconclusive_reason   InconclusiveReason
+	direction             OptimizationDirection
+	estimator             PairedRatioEstimator
+	interval_semantics    RatioIntervalSemantics
+	pair_count            int
+	alpha                 f64
+	confidence_level      f64
+	ratio_estimate        f64
+	rel_change            f64
+	speedup               f64
+	has_interval          bool
+	two_sided_ci          ConfidenceInterval
+	one_sided_lower_bound f64
+	one_sided_upper_bound f64
+	decision_lower_bound  f64
+	decision_upper_bound  f64
+	valid                 bool
+}
+
+fn validate_paired_ratio_config(cfg PairedRatioConfig) ! {
+	if cfg.direction == .unset || cfg.estimator == .unset || cfg.interval_semantics == .unset
+		|| cfg.quantile_method == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unset paired ratio configuration field')
+	}
+	if !math.is_finite(cfg.alpha) || cfg.alpha <= 0.0 || cfg.alpha >= 0.5
+		|| (1.0 - cfg.alpha) >= 1.0 || (0.5 * cfg.alpha) <= 0.0
+		|| (1.0 - 0.5 * cfg.alpha) >= 1.0 {
+		return errors.new_literal(err_invalid_confidence, .invalid_input, 'alpha must be representable in (0.0, 0.5)')
+	}
+	if !math.is_finite(cfg.min_effect_ratio) || cfg.min_effect_ratio < 0.0
+		|| cfg.min_effect_ratio >= 1.0 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'min_effect_ratio must be finite in [0.0, 1.0)')
+	}
+	if cfg.min_samples < 2 || cfg.min_samples > max_analysis_samples {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'min_samples must be in [2, max_analysis_samples]')
+	}
+	if cfg.bootstrap_resamples > max_bootstrap_resamples {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'bootstrap resamples exceed max_bootstrap_resamples')
+	}
+	if !cfg.bootstrap_seed.is_valid() || cfg.bootstrap_resamples < 100 {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'paired ratio bootstrap requires valid seed and resamples >= 100')
+	}
+}
+
+fn validate_paired_positive_samples(baseline []f64, candidate []f64) ! {
+	if baseline.len == 0 || candidate.len == 0 {
+		return errors.new_literal(err_empty_samples, .invalid_input, 'paired samples must not be empty')
+	}
+	if baseline.len != candidate.len {
+		return errors.new_literal(err_length_mismatch, .invalid_input, 'baseline and candidate must have identical length')
+	}
+	if baseline.len > max_analysis_samples {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'paired samples exceed max_analysis_samples')
+	}
+	if baseline.len < 2 {
+		return errors.new_literal(err_insufficient_samples, .invalid_input, 'paired ratio comparison requires at least 2 pairs')
+	}
+	for i := 0; i < baseline.len; i++ {
+		a := baseline[i]
+		b := candidate[i]
+		if !math.is_finite(a) || !math.is_finite(b) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite paired sample value')
+		}
+		if a <= 0.0 || b <= 0.0 {
+			return errors.new_literal(err_non_positive_sample, .invalid_input, 'paired ratio samples must be strictly positive')
+		}
+	}
+}
+
+fn safe_log_ratio(base f64, cand f64) !f64 {
+	if base == cand {
+		return 0.0
+	}
+	r := cand / base
+	lr := if math.is_finite(r) && r > 0.0 {
+		math.log(r)
+	} else {
+		math.log(cand) - math.log(base)
+	}
+	if !math.is_finite(lr) {
+		return errors.new_literal(err_overflow, .invalid_input, 'paired log-ratio overflow')
+	}
+	return lr
+}
+
+fn neumaier_mean_slice(values []f64) !f64 {
+	mut sum := 0.0
+	mut comp := 0.0
+	for x in values {
+		t := sum + x
+		if math.abs(sum) >= math.abs(x) {
+			comp += (sum - t) + x
+		} else {
+			comp += (x - t) + sum
+		}
+		sum = t
+	}
+	val := (sum + comp) / f64(values.len)
+	if !math.is_finite(val) {
+		return errors.new_literal(err_overflow, .invalid_input, 'paired ratio mean overflow')
+	}
+	return val
+}
+
+fn scaled_ratio_of_means_slice(baseline []f64, candidate []f64) !f64 {
+	mut max_a := baseline[0]
+	mut max_b := candidate[0]
+	for i := 1; i < baseline.len; i++ {
+		if baseline[i] > max_a {
+			max_a = baseline[i]
+		}
+		if candidate[i] > max_b {
+			max_b = candidate[i]
+		}
+	}
+	mut sum_a := 0.0
+	mut comp_a := 0.0
+	mut sum_b := 0.0
+	mut comp_b := 0.0
+	for i := 0; i < baseline.len; i++ {
+		xa := baseline[i] / max_a
+		ta := sum_a + xa
+		if math.abs(sum_a) >= math.abs(xa) {
+			comp_a += (sum_a - ta) + xa
+		} else {
+			comp_a += (xa - ta) + sum_a
+		}
+		sum_a = ta
+
+		xb := candidate[i] / max_b
+		tb := sum_b + xb
+		if math.abs(sum_b) >= math.abs(xb) {
+			comp_b += (sum_b - tb) + xb
+		} else {
+			comp_b += (xb - tb) + sum_b
+		}
+		sum_b = tb
+	}
+	sa := sum_a + comp_a
+	sb := sum_b + comp_b
+	if !math.is_finite(sa) || sa <= 0.0 || !math.is_finite(sb) || sb <= 0.0 {
+		return errors.new_literal(err_overflow, .invalid_input, 'paired scaled sum overflow')
+	}
+	scale_ratio := max_b / max_a
+	mut est := 0.0
+	if math.is_finite(scale_ratio) && scale_ratio > 0.0 {
+		est = (sb / sa) * scale_ratio
+	} else {
+		est = math.exp((math.log(sb) - math.log(sa)) + (math.log(max_b) - math.log(max_a)))
+	}
+	if !math.is_finite(est) || est <= 0.0 {
+		return errors.new_literal(err_overflow, .invalid_input, 'paired ratio of means overflow')
+	}
+	return est
+}
+
+fn paired_ratio_draw(baseline []f64, candidate []f64, precomp []f64, estimator PairedRatioEstimator, qmethod QuantileMethod, mut draw_a []f64, mut draw_b []f64, mut draw_idx []int, mut rng random.Rng) !f64 {
+	n := baseline.len
+	n_u64 := u64(n)
+	match estimator {
+		.geometric_mean_of_ratios {
+			mut sum := 0.0
+			mut comp := 0.0
+			for _ in 0 .. n {
+				idx := int(rng.next_u64_bounded(n_u64)!)
+				x := precomp[idx]
+				t := sum + x
+				if math.abs(sum) >= math.abs(x) {
+					comp += (sum - t) + x
+				} else {
+					comp += (x - t) + sum
+				}
+				sum = t
+			}
+			mean_lr := (sum + comp) / f64(n)
+			est := math.exp(mean_lr)
+			if !math.is_finite(est) || est <= 0.0 {
+				return errors.new_literal(err_overflow, .invalid_input, 'paired geometric mean ratio overflow')
+			}
+			return est
+		}
+		.median_of_ratios {
+			for i := 0; i < n; i++ {
+				idx := int(rng.next_u64_bounded(n_u64)!)
+				draw_a[i] = precomp[idx]
+			}
+			heapsort_f64(mut draw_a)
+			est := quantile_sorted_unchecked(draw_a, 0.5, qmethod)
+			if !math.is_finite(est) || est <= 0.0 {
+				return errors.new_literal(err_overflow, .invalid_input, 'paired median ratio overflow')
+			}
+			return est
+		}
+		.ratio_of_medians {
+			for i := 0; i < n; i++ {
+				idx := int(rng.next_u64_bounded(n_u64)!)
+				draw_a[i] = baseline[idx]
+				draw_b[i] = candidate[idx]
+			}
+			heapsort_f64(mut draw_a)
+			heapsort_f64(mut draw_b)
+			med_a := quantile_sorted_unchecked(draw_a, 0.5, qmethod)
+			med_b := quantile_sorted_unchecked(draw_b, 0.5, qmethod)
+			if !math.is_finite(med_a) || med_a <= 0.0 || !math.is_finite(med_b) || med_b <= 0.0 {
+				return errors.new_literal(err_overflow, .invalid_input, 'paired median overflow')
+			}
+			est := med_b / med_a
+			if !math.is_finite(est) || est <= 0.0 {
+				return errors.new_literal(err_overflow, .invalid_input, 'paired ratio of medians overflow')
+			}
+			return est
+		}
+		.ratio_of_means {
+			mut max_a := 0.0
+			mut max_b := 0.0
+			for i := 0; i < n; i++ {
+				idx := int(rng.next_u64_bounded(n_u64)!)
+				draw_idx[i] = idx
+				a := baseline[idx]
+				b := candidate[idx]
+				if i == 0 || a > max_a {
+					max_a = a
+				}
+				if i == 0 || b > max_b {
+					max_b = b
+				}
+			}
+			mut sum_a := 0.0
+			mut comp_a := 0.0
+			mut sum_b := 0.0
+			mut comp_b := 0.0
+			for i := 0; i < n; i++ {
+				idx := draw_idx[i]
+				xa := baseline[idx] / max_a
+				ta := sum_a + xa
+				if math.abs(sum_a) >= math.abs(xa) {
+					comp_a += (sum_a - ta) + xa
+				} else {
+					comp_a += (xa - ta) + sum_a
+				}
+				sum_a = ta
+
+				xb := candidate[idx] / max_b
+				tb := sum_b + xb
+				if math.abs(sum_b) >= math.abs(xb) {
+					comp_b += (sum_b - tb) + xb
+				} else {
+					comp_b += (xb - tb) + sum_b
+				}
+				sum_b = tb
+			}
+			sa := sum_a + comp_a
+			sb := sum_b + comp_b
+			if !math.is_finite(sa) || sa <= 0.0 || !math.is_finite(sb) || sb <= 0.0 {
+				return errors.new_literal(err_overflow, .invalid_input, 'paired mean overflow')
+			}
+			scale_ratio := max_b / max_a
+			mut est := 0.0
+			if math.is_finite(scale_ratio) && scale_ratio > 0.0 {
+				est = (sb / sa) * scale_ratio
+			} else {
+				est = math.exp((math.log(sb) - math.log(sa)) + (math.log(max_b) - math.log(max_a)))
+			}
+			if !math.is_finite(est) || est <= 0.0 {
+				return errors.new_literal(err_overflow, .invalid_input, 'paired ratio of means overflow')
+			}
+			return est
+		}
+		.unset {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'unset paired ratio estimator')
+		}
+	}
+}
+
+// compare_paired_ratios performs deterministic paired bootstrap analysis of candidate/baseline ratios (B/A)
+// over strictly positive aligned pairs, reporting both two-sided (1-alpha) equal-tailed CI and one-sided (1-alpha) bounds.
+pub fn compare_paired_ratios(baseline []f64, candidate []f64, cfg PairedRatioConfig) !PairedRatioResult {
+	validate_paired_ratio_config(cfg)!
+	validate_paired_positive_samples(baseline, candidate)!
+	n := baseline.len
+	validate_bootstrap_params(cfg.bootstrap_seed, cfg.bootstrap_resamples, u64(n) * u64(2))!
+
+	need_precomp := cfg.estimator == .geometric_mean_of_ratios
+		|| cfg.estimator == .median_of_ratios
+	mut precomp := if need_precomp {
+		alloc_f64_buf(n)!
+	} else {
+		[]f64{}
+	}
+	defer {
+		if precomp.len > 0 {
+			unsafe { precomp.free() }
+		}
+	}
+
+	if cfg.estimator == .geometric_mean_of_ratios {
+		for i := 0; i < n; i++ {
+			precomp[i] = safe_log_ratio(baseline[i], candidate[i])!
+		}
+	} else if cfg.estimator == .median_of_ratios {
+		for i := 0; i < n; i++ {
+			r := candidate[i] / baseline[i]
+			if !math.is_finite(r) || r <= 0.0 {
+				return errors.new_literal(err_overflow, .invalid_input, 'paired ratio overflow or underflow')
+			}
+			precomp[i] = r
+		}
+	}
+
+	need_draw_a := cfg.estimator == .median_of_ratios || cfg.estimator == .ratio_of_medians
+	need_draw_b := cfg.estimator == .ratio_of_medians
+	need_draw_idx := cfg.estimator == .ratio_of_means
+	mut draw_a := if need_draw_a { alloc_f64_buf(n)! } else { []f64{} }
+	defer {
+		if draw_a.len > 0 {
+			unsafe { draw_a.free() }
+		}
+	}
+	mut draw_b := if need_draw_b { alloc_f64_buf(n)! } else { []f64{} }
+	defer {
+		if draw_b.len > 0 {
+			unsafe { draw_b.free() }
+		}
+	}
+	mut draw_idx := if need_draw_idx { alloc_int_buf(n)! } else { []int{} }
+	defer {
+		if draw_idx.len > 0 {
+			unsafe { draw_idx.free() }
+		}
+	}
+
+	mut ratio_est := 0.0
+	match cfg.estimator {
+		.geometric_mean_of_ratios {
+			mean_lr := neumaier_mean_slice(precomp)!
+			ratio_est = math.exp(mean_lr)
+		}
+		.median_of_ratios {
+			for i := 0; i < n; i++ {
+				draw_a[i] = precomp[i]
+			}
+			heapsort_f64(mut draw_a)
+			ratio_est = quantile_sorted_unchecked(draw_a, 0.5, cfg.quantile_method)
+		}
+		.ratio_of_medians {
+			for i := 0; i < n; i++ {
+				draw_a[i] = baseline[i]
+				draw_b[i] = candidate[i]
+			}
+			heapsort_f64(mut draw_a)
+			heapsort_f64(mut draw_b)
+			med_a := quantile_sorted_unchecked(draw_a, 0.5, cfg.quantile_method)
+			med_b := quantile_sorted_unchecked(draw_b, 0.5, cfg.quantile_method)
+			if !math.is_finite(med_a) || med_a <= 0.0 || !math.is_finite(med_b) || med_b <= 0.0 {
+				return errors.new_literal(err_overflow, .invalid_input, 'paired median point estimate overflow')
+			}
+			ratio_est = med_b / med_a
+		}
+		.ratio_of_means {
+			ratio_est = scaled_ratio_of_means_slice(baseline, candidate)!
+		}
+		.unset {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'unset paired ratio estimator')
+		}
+	}
+	if !math.is_finite(ratio_est) || ratio_est <= 0.0 {
+		return errors.new_literal(err_overflow, .invalid_input, 'paired ratio estimate overflow')
+	}
+	rel_change := ratio_est - 1.0
+	speedup := if cfg.direction == .lower_is_better { 1.0 / ratio_est } else { ratio_est }
+	if !math.is_finite(rel_change) || !math.is_finite(speedup) || speedup <= 0.0 {
+		return errors.new_literal(err_overflow, .invalid_input, 'paired ratio derived metric overflow')
+	}
+
+	conf_level := 1.0 - cfg.alpha
+	if n < cfg.min_samples {
+		return PairedRatioResult{
+			verdict:             .inconclusive
+			inconclusive_reason: .insufficient_samples
+			direction:           cfg.direction
+			estimator:           cfg.estimator
+			interval_semantics:  cfg.interval_semantics
+			pair_count:          n
+			alpha:               cfg.alpha
+			confidence_level:    conf_level
+			ratio_estimate:      ratio_est
+			rel_change:          rel_change
+			speedup:             speedup
+			has_interval:        false
+			valid:               true
+		}
+	}
+
+	mut boot_ratios := alloc_f64_buf(cfg.bootstrap_resamples)!
+	defer {
+		unsafe { boot_ratios.free() }
+	}
+	mut rng := cfg.bootstrap_seed.rng()!
+	for r := 0; r < cfg.bootstrap_resamples; r++ {
+		boot_ratios[r] = paired_ratio_draw(baseline, candidate, precomp, cfg.estimator,
+			cfg.quantile_method, mut draw_a, mut draw_b, mut draw_idx, mut rng)!
+	}
+	heapsort_f64(mut boot_ratios)
+
+	two_lo := quantile_sorted_unchecked(boot_ratios, 0.5 * cfg.alpha, .linear_r7)
+	two_hi := quantile_sorted_unchecked(boot_ratios, 1.0 - 0.5 * cfg.alpha, .linear_r7)
+	one_lo := quantile_sorted_unchecked(boot_ratios, cfg.alpha, .linear_r7)
+	one_hi := quantile_sorted_unchecked(boot_ratios, 1.0 - cfg.alpha, .linear_r7)
+	if !math.is_finite(two_lo) || two_lo <= 0.0 || !math.is_finite(two_hi) || two_hi <= 0.0
+		|| !math.is_finite(one_lo) || one_lo <= 0.0 || !math.is_finite(one_hi) || one_hi <= 0.0 {
+		return errors.new_literal(err_overflow, .invalid_input, 'paired ratio bootstrap interval overflow')
+	}
+
+	two_sided_ci := ConfidenceInterval{
+		estimate:         ratio_est
+		lower:            two_lo
+		upper:            two_hi
+		confidence_level: conf_level
+		method:           .bootstrap_percentile
+		valid:            true
+	}
+	dec_lo := if cfg.interval_semantics == .two_sided_equal_tailed { two_lo } else { one_lo }
+	dec_hi := if cfg.interval_semantics == .two_sided_equal_tailed { two_hi } else { one_hi }
+
+	lower_thresh := 1.0 - cfg.min_effect_ratio
+	upper_thresh := 1.0 + cfg.min_effect_ratio
+
+	mut verdict := Verdict.inconclusive
+	mut reason := InconclusiveReason.none
+	if dec_hi < lower_thresh {
+		verdict = direction_verdict(true, cfg.direction)
+	} else if dec_lo > upper_thresh {
+		verdict = direction_verdict(false, cfg.direction)
+	} else if dec_lo >= lower_thresh && dec_hi <= upper_thresh {
+		verdict = .no_change
+	} else {
+		verdict = .inconclusive
+		reason = .high_noise_ci_spans_threshold
+	}
+
+	return PairedRatioResult{
+		verdict:               verdict
+		inconclusive_reason:   reason
+		direction:             cfg.direction
+		estimator:             cfg.estimator
+		interval_semantics:    cfg.interval_semantics
+		pair_count:            n
+		alpha:                 cfg.alpha
+		confidence_level:      conf_level
+		ratio_estimate:        ratio_est
+		rel_change:            rel_change
+		speedup:               speedup
+		has_interval:          true
+		two_sided_ci:          two_sided_ci
+		one_sided_lower_bound: one_lo
+		one_sided_upper_bound: one_hi
+		decision_lower_bound:  dec_lo
+		decision_upper_bound:  dec_hi
+		valid:                 true
+	}
+}
+
+pub struct HolmConfig {
+pub:
+	alpha            f64
+	min_effect_ratio f64
+}
+
+pub struct HolmEntry {
+pub:
+	original_index          int
+	sorted_rank             int
+	raw_p_value             f64
+	adjusted_p_value        f64
+	statistically_rejected  bool
+	has_effect              bool
+	abs_rel_change          f64
+	practically_relevant    bool
+	practically_significant bool
+	valid                   bool
+}
+
+pub struct HolmSummary {
+pub:
+	family_size                   int
+	alpha                         f64
+	has_effects                   bool
+	min_effect_ratio              f64
+	statistically_rejected_count  int
+	practically_significant_count int
+	valid                         bool
+}
+
+fn holm_idx_less(p_values []f64, a int, b int) bool {
+	pa := p_values[a]
+	pb := p_values[b]
+	if pa < pb {
+		return true
+	}
+	if pa > pb {
+		return false
+	}
+	return a < b
+}
+
+fn sift_down_holm_idx(p_values []f64, mut order []int, start int, end int) {
+	mut root := start
+	for {
+		left := 2 * root + 1
+		if left > end {
+			break
+		}
+		mut swap_idx := root
+		if holm_idx_less(p_values, order[swap_idx], order[left]) {
+			swap_idx = left
+		}
+		right := left + 1
+		if right <= end && holm_idx_less(p_values, order[swap_idx], order[right]) {
+			swap_idx = right
+		}
+		if swap_idx == root {
+			break
+		}
+		tmp := order[root]
+		order[root] = order[swap_idx]
+		order[swap_idx] = tmp
+		root = swap_idx
+	}
+}
+
+fn heapsort_holm_idx(p_values []f64, mut order []int) {
+	n := order.len
+	if n <= 1 {
+		return
+	}
+	mut start := (n - 2) / 2
+	for start >= 0 {
+		sift_down_holm_idx(p_values, mut order, start, n - 1)
+		if start == 0 {
+			break
+		}
+		start--
+	}
+	mut end := n - 1
+	for end > 0 {
+		tmp := order[0]
+		order[0] = order[end]
+		order[end] = tmp
+		end--
+		sift_down_holm_idx(p_values, mut order, 0, end)
+	}
+}
+
+fn holm_bonferroni_core(p_values []f64, rel_changes []f64, has_effects bool, alpha f64, min_effect_ratio f64, mut dst []HolmEntry) !HolmSummary {
+	if !math.is_finite(alpha) || alpha <= 0.0 || alpha >= 0.5 {
+		return errors.new_literal(err_invalid_confidence, .invalid_input, 'alpha must be in (0.0, 0.5)')
+	}
+	if has_effects && (!math.is_finite(min_effect_ratio) || min_effect_ratio < 0.0) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'min_effect_ratio must be finite >= 0.0')
+	}
+	m := p_values.len
+	if m == 0 {
+		return errors.new_literal(err_empty_samples, .invalid_input, 'p_values must not be empty')
+	}
+	if m > max_analysis_samples {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'p_values exceed max_analysis_samples')
+	}
+	if has_effects && rel_changes.len != m {
+		return errors.new_literal(err_length_mismatch, .invalid_input, 'rel_changes length must match p_values length')
+	}
+	if dst.len < m {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than p_values')
+	}
+	for i := 0; i < m; i++ {
+		p := p_values[i]
+		if !math.is_finite(p) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite p-value')
+		}
+		if p < 0.0 || p > 1.0 {
+			return errors.new_literal(err_invalid_p_value, .invalid_input, 'p-value must be in [0.0, 1.0]')
+		}
+		if has_effects && !math.is_finite(rel_changes[i]) {
+			return errors.new_literal(err_nan_or_inf, .invalid_input, 'non-finite relative change')
+		}
+	}
+
+	mut order := alloc_int_buf(m)!
+	defer {
+		unsafe { order.free() }
+	}
+	for i := 0; i < m; i++ {
+		order[i] = i
+	}
+	heapsort_holm_idx(p_values, mut order)
+
+	mut running_max := 0.0
+	mut stat_rej_count := 0
+	mut prac_sig_count := 0
+
+	for k := 0; k < m; k++ {
+		orig := order[k]
+		raw_p := if p_values[orig] == 0.0 { 0.0 } else { p_values[orig] }
+		mut adj := f64(m - k) * raw_p
+		if adj < running_max {
+			adj = running_max
+		}
+		if adj > 1.0 {
+			adj = 1.0
+		}
+		running_max = adj
+
+		stat_rej := adj < alpha
+		if stat_rej {
+			stat_rej_count++
+		}
+		mut abs_rc := 0.0
+		mut prac_rel := false
+		mut prac_sig := false
+		if has_effects {
+			abs_rc = math.abs(rel_changes[orig])
+			prac_rel = abs_rc > min_effect_ratio
+			prac_sig = stat_rej && prac_rel
+			if prac_sig {
+				prac_sig_count++
+			}
+		}
+
+		dst[orig] = HolmEntry{
+			original_index:          orig
+			sorted_rank:             k
+			raw_p_value:             raw_p
+			adjusted_p_value:        adj
+			statistically_rejected:  stat_rej
+			has_effect:              has_effects
+			abs_rel_change:          abs_rc
+			practically_relevant:    prac_rel
+			practically_significant: prac_sig
+			valid:                   true
+		}
+	}
+
+	return HolmSummary{
+		family_size:                   m
+		alpha:                         alpha
+		has_effects:                   has_effects
+		min_effect_ratio:              if has_effects { min_effect_ratio } else { 0.0 }
+		statistically_rejected_count:  stat_rej_count
+		practically_significant_count: prac_sig_count
+		valid:                         true
+	}
+}
+
+// holm_bonferroni_into applies step-down Holm-Bonferroni multiple-testing correction
+// across all m hypotheses (zero-based k, monotone cumulative max, clamped to 1.0),
+// writing results back at original indices into dst atomically.
+pub fn holm_bonferroni_into(p_values []f64, alpha f64, mut dst []HolmEntry) !HolmSummary {
+	return holm_bonferroni_core(p_values, []f64{}, false, alpha, 0.0, mut dst)
+}
+
+// holm_bonferroni_with_effects_into applies Holm-Bonferroni correction across the full family m
+// and separately evaluates practical effect significance (|rel_changes[i]| > min_effect_ratio)
+// without shrinking m. Pass signed relative changes (B/A - 1, e.g. PairedRatioResult.rel_change),
+// never raw B/A ratios.
+pub fn holm_bonferroni_with_effects_into(p_values []f64, rel_changes []f64, cfg HolmConfig, mut dst []HolmEntry) !HolmSummary {
+	return holm_bonferroni_core(p_values, rel_changes, true, cfg.alpha, cfg.min_effect_ratio, mut
+		dst)
 }

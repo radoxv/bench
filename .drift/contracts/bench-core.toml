@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "bench-core"
-intent = "Verify root module bench: portable DCE barriers preserving exact 64-bit/IEEE bits, Environment fingerprinting and compatibility policies, FunctionalUnit and Sample unit/missing!=0 semantics, deterministic ManualClock harness execution with warmup/calibration/overhead/timer/teardown/budget invariants, and unified policy-gated regression comparison."
+intent = "Verify root module bench: portable DCE barriers preserving exact 64-bit/IEEE bits, Environment fingerprinting and compatibility policies, FunctionalUnit and Sample unit/missing!=0 semantics, deterministic ManualClock single-case and randomized balanced paired AB/BA harness execution with separated warmup/calibration/overhead/timer/teardown/budget invariants, and unified policy-gated regression comparison."
 
 [use]
 profile = "bench-api@1"
@@ -135,6 +135,58 @@ then.error_code = ""
 then.status = "inconclusive"
 then.reason = "environment_mismatch"
 then.bool_output = false
+
+[cases.run-paired-balanced-order-reproducible-and-metadata]
+at = ["unit"]
+writes = ["state"]
+when.operation = "run_paired_balanced_reproducible"
+when.text_arg = "corpus.paired-core"
+when.int_input = 6
+when.int_arg = 42
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 3
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "corpus.paired-core"
+
+[cases.run-paired-aa-linear-drift-cancels-bias]
+at = ["unit"]
+writes = ["state"]
+when.operation = "run_paired_aa_linear_drift"
+when.int_input = 10
+when.int_arg = 50
+then.ok = true
+then.error_code = ""
+then.float_output = 0.0
+then.bool_output = true
+
+[cases.run-paired-odd-balanced-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "run_paired_odd_balanced_rejected"
+when.int_input = 5
+then.ok = false
+then.error_code = "50001"
+then.category = "invalid_input"
+
+[cases.run-paired-invalid-seed-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "run_paired_invalid_seed_rejected"
+then.ok = false
+then.error_code = "50001"
+then.category = "invalid_input"
+
+[cases.run-paired-unit-mismatch-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "run_paired_unit_mismatch_rejected"
+then.ok = false
+then.error_code = "50010"
+then.category = "conflict"
 
 [approval]
 behavior_ref = "dr2b:41e016d2e9ad"

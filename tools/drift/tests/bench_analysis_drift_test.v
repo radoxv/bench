@@ -29,6 +29,7 @@ fn run_analysis_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	mut status := ''
 	mut reason := ''
 	mut int_out := i64(0)
+	mut int_sec := i64(0)
 	mut float_out := 0.0
 	mut float_sec := 0.0
 	mut bool_out := false
@@ -270,6 +271,266 @@ fn run_analysis_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'paired_ratios_exact_and_reproducible' {
+			samples_a := when_f64_array(ctx, case_id, 'samples')!
+			defer {
+				unsafe { samples_a.free() }
+			}
+			samples_b := when_f64_array(ctx, case_id, 'samples_b')!
+			defer {
+				unsafe { samples_b.free() }
+			}
+			seed_val := u64(ctx.when_int(case_id, 'int_input')!)
+			seed := check.new_seed(seed_val, 1, .xoshiro256ss_v1)!
+			cfg := analysis.PairedRatioConfig{
+				direction:           .lower_is_better
+				estimator:           .geometric_mean_of_ratios
+				interval_semantics:  .two_sided_equal_tailed
+				quantile_method:     .linear_r7
+				alpha:               0.05
+				min_effect_ratio:    0.10
+				min_samples:         4
+				bootstrap_seed:      seed
+				bootstrap_resamples: 200
+			}
+			r1 := analysis.compare_paired_ratios(samples_a, samples_b, cfg)!
+			r_med := analysis.compare_paired_ratios(samples_a, samples_b, analysis.PairedRatioConfig{
+				...cfg
+				estimator: .median_of_ratios
+			})!
+			r_rmed := analysis.compare_paired_ratios(samples_a, samples_b, analysis.PairedRatioConfig{
+				...cfg
+				estimator: .ratio_of_medians
+			})!
+			r_rmean := analysis.compare_paired_ratios(samples_a, samples_b, analysis.PairedRatioConfig{
+				...cfg
+				estimator: .ratio_of_means
+			})!
+			// Non-degenerate reproducibility & seed sensitivity check
+			nd_a := [100.0, 100.0, 100.0, 100.0, 100.0, 100.0]
+			nd_b := [45.0, 48.0, 50.0, 52.0, 55.0, 62.0]
+			defer {
+				unsafe {
+					nd_a.free()
+					nd_b.free()
+				}
+			}
+			nd1 := analysis.compare_paired_ratios(nd_a, nd_b, cfg)!
+			nd2 := analysis.compare_paired_ratios(nd_a, nd_b, cfg)!
+			alt_seed := check.new_seed(seed_val + 555, 9, .xoshiro256ss_v1)!
+			nd_alt := analysis.compare_paired_ratios(nd_a, nd_b, analysis.PairedRatioConfig{
+				...cfg
+				bootstrap_seed: alt_seed
+			})!
+			status = r1.verdict.str()
+			float_out = math.round(r1.ratio_estimate * 1e12) / 1e12
+			float_sec = math.round(r1.speedup * 1e12) / 1e12
+			all_half := math.abs(r_med.ratio_estimate - 0.5) < 1e-12
+				&& math.abs(r_rmed.ratio_estimate - 0.5) < 1e-12
+				&& math.abs(r_rmean.ratio_estimate - 0.5) < 1e-12
+			bool_out = all_half && nd1.has_interval && nd1.two_sided_ci.upper > nd1.two_sided_ci.lower
+				&& math.f64_bits(nd1.two_sided_ci.lower) == math.f64_bits(nd2.two_sided_ci.lower)
+				&& math.f64_bits(nd1.two_sided_ci.upper) == math.f64_bits(nd2.two_sided_ci.upper)
+				&& (math.f64_bits(nd1.two_sided_ci.lower) != math.f64_bits(nd_alt.two_sided_ci.lower)
+					|| math.f64_bits(nd1.two_sided_ci.upper) != math.f64_bits(nd_alt.two_sided_ci.upper))
+			bool_sec = r1.has_interval && r1.two_sided_ci.upper < 0.90
+		}
+		'paired_ratios_interval_semantics' {
+			samples_a := when_f64_array(ctx, case_id, 'samples')!
+			defer {
+				unsafe { samples_a.free() }
+			}
+			samples_b := when_f64_array(ctx, case_id, 'samples_b')!
+			defer {
+				unsafe { samples_b.free() }
+			}
+			seed_val := u64(ctx.when_int(case_id, 'int_input')!)
+			seed := check.new_seed(seed_val, 77, .xoshiro256ss_v1)!
+			two := analysis.compare_paired_ratios(samples_a, samples_b, analysis.PairedRatioConfig{
+				direction:           .lower_is_better
+				estimator:           .geometric_mean_of_ratios
+				interval_semantics:  .two_sided_equal_tailed
+				quantile_method:     .linear_r7
+				alpha:               0.05
+				min_effect_ratio:    0.05
+				min_samples:         4
+				bootstrap_seed:      seed
+				bootstrap_resamples: 400
+			})!
+			one := analysis.compare_paired_ratios(samples_a, samples_b, analysis.PairedRatioConfig{
+				direction:           .lower_is_better
+				estimator:           .geometric_mean_of_ratios
+				interval_semantics:  .one_sided_alpha
+				quantile_method:     .linear_r7
+				alpha:               0.05
+				min_effect_ratio:    0.05
+				min_samples:         4
+				bootstrap_seed:      seed
+				bootstrap_resamples: 400
+			})!
+			bool_out = two.two_sided_ci.lower <= two.one_sided_lower_bound
+				&& two.one_sided_lower_bound <= two.one_sided_upper_bound
+				&& two.one_sided_upper_bound < two.two_sided_ci.upper
+			bool_sec = two.decision_upper_bound == two.two_sided_ci.upper
+				&& one.decision_upper_bound == one.one_sided_upper_bound
+		}
+		'paired_ratios_length_mismatch' {
+			samples_a := when_f64_array(ctx, case_id, 'samples')!
+			defer {
+				unsafe { samples_a.free() }
+			}
+			samples_b := when_f64_array(ctx, case_id, 'samples_b')!
+			defer {
+				unsafe { samples_b.free() }
+			}
+			seed := check.new_seed(69, 1, .xoshiro256ss_v1)!
+			if _ := analysis.compare_paired_ratios(samples_a, samples_b, analysis.PairedRatioConfig{
+				direction:           .lower_is_better
+				estimator:           .median_of_ratios
+				interval_semantics:  .two_sided_equal_tailed
+				quantile_method:     .linear_r7
+				alpha:               0.05
+				min_effect_ratio:    0.05
+				min_samples:         2
+				bootstrap_seed:      seed
+				bootstrap_resamples: 200
+			}) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'paired_ratios_non_positive' {
+			samples_a := when_f64_array(ctx, case_id, 'samples')!
+			defer {
+				unsafe { samples_a.free() }
+			}
+			samples_b := when_f64_array(ctx, case_id, 'samples_b')!
+			defer {
+				unsafe { samples_b.free() }
+			}
+			seed := check.new_seed(69, 1, .xoshiro256ss_v1)!
+			if _ := analysis.compare_paired_ratios(samples_a, samples_b, analysis.PairedRatioConfig{
+				direction:           .lower_is_better
+				estimator:           .ratio_of_medians
+				interval_semantics:  .two_sided_equal_tailed
+				quantile_method:     .linear_r7
+				alpha:               0.05
+				min_effect_ratio:    0.05
+				min_samples:         2
+				bootstrap_seed:      seed
+				bootstrap_resamples: 200
+			}) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'paired_ratios_nan_rejected' {
+			sa := [10.0, math.nan(), 30.0]
+			sb := [10.0, 20.0, 30.0]
+			defer {
+				unsafe {
+					sa.free()
+					sb.free()
+				}
+			}
+			seed := check.new_seed(69, 1, .xoshiro256ss_v1)!
+			if _ := analysis.compare_paired_ratios(sa, sb, analysis.PairedRatioConfig{
+				direction:           .lower_is_better
+				estimator:           .ratio_of_means
+				interval_semantics:  .two_sided_equal_tailed
+				quantile_method:     .linear_r7
+				alpha:               0.05
+				min_effect_ratio:    0.05
+				min_samples:         2
+				bootstrap_seed:      seed
+				bootstrap_resamples: 200
+			}) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+		}
+		'holm_stepdown_ties' {
+			pvals := when_f64_array(ctx, case_id, 'samples')!
+			defer {
+				unsafe { pvals.free() }
+			}
+			alpha := when_f64(ctx, case_id, 'float_input')!
+			mut dst := []analysis.HolmEntry{len: pvals.len, cap: pvals.len}
+			defer {
+				unsafe { dst.free() }
+			}
+			hsum := analysis.holm_bonferroni_into(pvals, alpha, mut dst)!
+			int_out = i64(hsum.statistically_rejected_count)
+			float_out = math.round(dst[0].adjusted_p_value * 1e12) / 1e12
+			float_sec = math.round(dst[1].adjusted_p_value * 1e12) / 1e12
+			bool_out = dst[1].sorted_rank == 0 && dst[2].sorted_rank == 1
+				&& math.f64_bits(dst[1].adjusted_p_value) == math.f64_bits(dst[2].adjusted_p_value)
+				&& dst[3].original_index == 3
+			observed_writes = ['out']
+		}
+		'holm_practical_effect_full_family' {
+			pvals := when_f64_array(ctx, case_id, 'samples')!
+			defer {
+				unsafe { pvals.free() }
+			}
+			effs := when_f64_array(ctx, case_id, 'samples_b')!
+			defer {
+				unsafe { effs.free() }
+			}
+			alpha := when_f64(ctx, case_id, 'float_input')!
+			min_eff := when_f64(ctx, case_id, 'float_arg')!
+			mut dst := []analysis.HolmEntry{len: pvals.len, cap: pvals.len}
+			defer {
+				unsafe { dst.free() }
+			}
+			hsum := analysis.holm_bonferroni_with_effects_into(pvals, effs, analysis.HolmConfig{
+				alpha:            alpha
+				min_effect_ratio: min_eff
+			}, mut dst)!
+			int_out = i64(hsum.statistically_rejected_count)
+			int_sec = i64(hsum.practically_significant_count)
+			float_out = math.round(dst[1].adjusted_p_value * 1e12) / 1e12
+			bool_out = hsum.family_size == pvals.len && dst[1].practically_relevant
+				&& !dst[1].statistically_rejected
+			observed_writes = ['out']
+		}
+		'holm_invalid_p_atomic' {
+			pvals := when_f64_array(ctx, case_id, 'samples')!
+			defer {
+				unsafe { pvals.free() }
+			}
+			alpha := when_f64(ctx, case_id, 'float_input')!
+			sentinel := analysis.HolmEntry{
+				original_index: 777
+				raw_p_value:    0.33
+			}
+			mut dst := []analysis.HolmEntry{len: pvals.len, cap: pvals.len, init: sentinel}
+			defer {
+				unsafe { dst.free() }
+			}
+			if _ := analysis.holm_bonferroni_into(pvals, alpha, mut dst) {
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			for e in dst {
+				if e.original_index != 777 || e.raw_p_value != 0.33 || e.valid {
+					observed_writes = ['out']
+					break
+				}
+			}
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -294,6 +555,7 @@ fn run_analysis_case(mut ctx drift_v.DriftContext, case_id string) ! {
 	obs_map['status'] = json2.Any(status)
 	obs_map['reason'] = json2.Any(reason)
 	obs_map['int_output'] = json2.Any(int_out)
+	obs_map['int_secondary'] = json2.Any(int_sec)
 	obs_map['float_output'] = json2.Any(float_out)
 	obs_map['float_secondary'] = json2.Any(float_sec)
 	obs_map['bool_output'] = json2.Any(bool_out)
@@ -328,6 +590,14 @@ fn test_bench_analysis_contract() ! {
 		'compare-samples-regressed-under-bootstrap',
 		'compare-samples-insufficient-samples-inconclusive',
 		'compare-samples-contradictory-welch-median-fails-closed',
+		'compare-paired-ratios-exact-estimand-and-reproducible',
+		'compare-paired-ratios-interval-semantics-distinguished',
+		'compare-paired-ratios-length-mismatch-fails-closed',
+		'compare-paired-ratios-non-positive-fails-closed',
+		'compare-paired-ratios-nan-fails-closed',
+		'holm-bonferroni-step-down-ties-and-index-restore',
+		'holm-bonferroni-practical-effect-preserves-family-size',
+		'holm-bonferroni-invalid-p-value-fails-atomic',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'bench-analysis'
