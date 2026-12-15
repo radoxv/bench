@@ -189,7 +189,7 @@ then.error_code = "50010"
 then.category = "conflict"
 
 [approval]
-behavior_ref = "dr2b:41e016d2e9ad"
+behavior_ref = "dr2b:e2ea4536186f"
 assurance_ref = "dr2a:15ecdc309caa"
 by = "Lukasz Radkiewicz"
-at = 2026-12-11T15:54:55Z
+at = 2026-12-15T08:37:59Z
