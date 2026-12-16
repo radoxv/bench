@@ -101,6 +101,7 @@ pub:
 
 pub fn summarize(samples []f64, cfg SummaryConfig) !DistributionSummary
 pub fn quantile_sorted(sorted []f64, q f64, method QuantileMethod) !f64
+pub fn quantiles_into(samples []f64, qs []f64, method QuantileMethod, mut dst []f64) !int
 pub fn classify_outliers_into(samples []f64, cfg SummaryConfig, mut dst []OutlierSeverity) !int
 ```
 
@@ -110,8 +111,33 @@ pub fn classify_outliers_into(samples []f64, cfg SummaryConfig, mut dst []Outlie
 - `linear_r7`: `h = f64(n - 1) * q`, `lo = int(math.floor(h))`, `hi = int(math.ceil(h))`,
   `frac = h - f64(lo)`, `sorted[lo] + frac * (sorted[hi] - sorted[lo])`
   (using `sorted[lo] * (1.0 - frac) + sorted[hi] * frac` fallback if `hi - lo` overflows `f64`).
+- `quantile_sorted`: validates non-decreasing order under IEEE 754 `totalOrder`
+  on signed zeros (`-0.0 < +0.0`, rejecting `[+0.0, -0.0]` with
+  `err_invalid_config`), matching `quantiles_into` bit-for-bit across all valid
+  inputs.
+- `quantiles_into`: computes `qs.len` requested quantiles (`q in [0.0, 1.0]`,
+  preserving caller order including unsorted or duplicate `qs`) of unsorted
+  finite `samples` into `dst[0..qs.len]` without mutating `samples` or `qs`,
+  returning `qs.len`. Uses recursive multi-quantile introselect with
+  Bentley-McIlroy 3-way partitioning, Tukey's ninther pivot selection, an
+  adaptive small-`N` / dense-`K` cutoff to 3-way introsort, and heapsort
+  depth-limit fallback (`O(N log(1 + min(K, N)) + K)` expected under random
+  inputs, `O(N log(1 + N) + K)` deterministic worst-case). Orders finite `f64`
+  values under IEEE 754 `totalOrder` on signed zeros (`-0.0 < +0.0`),
+  guaranteeing bit-for-bit algorithmic parity with full total-order sorting and
+  permutation invariance across mixed signed zeros. Validates `method`, finite
+  `samples` (`1..max_analysis_samples`), finite `qs` in `[0.0, 1.0]`
+  (`1..max_analysis_samples`), `dst.len >= qs.len` (`err_buffer_too_small`), and
+  whole-slice non-overlap of `dst[0..dst.len]` against both `samples` and `qs`
+  (`err_invalid_config`) before writing to `dst`.
 - `trimmed_mean`: `k = int(math.floor(trim_fraction * f64(n)))` dropped from
   each tail (ensuring `n - 2 * k >= 1`), Chan/Welford mean over `sorted[k .. n - k]`.
+  `summarize` retains a full `totalOrder` 3-way introsort over `sorted` so
+  `trimmed_mean` preserves canonical sorted-order floating-point summation
+  (bit-identical to prior releases on all inputs without mixed `-0.0`/`+0.0`,
+  and now permutation-invariant on mixed signed zeros), while MAD
+  (`compute_mad_from_samples`), `classify_outliers_into`, and bootstrap
+  median/percentile paths use introselect without full sorting.
 - `tukey_iqr`: uses `q1 = p25`, `q3 = p75`, `iqr = q3 - q1` computed via
   `cfg.quantile_method`. When `iqr == 0.0`, all values equal to `q1` are
   `.normal`, while values strictly outside are `.low_severe` / `.high_severe`.

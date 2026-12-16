@@ -151,8 +151,7 @@ fn bootstrap_median_draw(samples []f64, method QuantileMethod, mut draw []f64, m
 		idx := int(rng.next_u64_bounded(n_u64)!)
 		draw[i] = samples[idx]
 	}
-	heapsort_f64(mut draw)
-	return quantile_sorted_unchecked(draw, 0.5, method)
+	return select_single_quantile_inplace(mut draw, 0.5, method)
 }
 
 // confidence_interval computes a confidence interval for the mean or median of samples.
@@ -211,15 +210,14 @@ pub fn confidence_interval(samples []f64, level f64, estimator EstimatorKind, me
 		}
 		est = m.mean()!
 	} else {
-		mut sorted := alloc_f64_buf(samples.len)!
+		mut work := alloc_f64_buf(samples.len)!
 		defer {
-			unsafe { sorted.free() }
+			unsafe { work.free() }
 		}
 		for i := 0; i < samples.len; i++ {
-			sorted[i] = samples[i]
+			work[i] = samples[i]
 		}
-		heapsort_f64(mut sorted)
-		est = quantile_sorted_unchecked(sorted, 0.5, .linear_r7)
+		est = select_single_quantile_inplace(mut work, 0.5, .linear_r7)
 	}
 
 	mut boot_ests := alloc_f64_buf(resamples)!
@@ -250,11 +248,10 @@ pub fn confidence_interval(samples []f64, level f64, estimator EstimatorKind, me
 		}
 		boot_ests[r] = est_r
 	}
-	heapsort_f64(mut boot_ests)
 	alpha := 1.0 - level
 	// Percentile CI endpoints use linear_r7 interpolation.
-	lower := quantile_sorted_unchecked(boot_ests, 0.5 * alpha, .linear_r7)
-	upper := quantile_sorted_unchecked(boot_ests, 1.0 - 0.5 * alpha, .linear_r7)
+	lower, upper := select_two_quantiles_inplace(mut boot_ests, 0.5 * alpha, 1.0 - 0.5 * alpha,
+		.linear_r7)!
 	if !math.is_finite(est) || !math.is_finite(lower) || !math.is_finite(upper) {
 		return errors.new_literal(err_overflow, .invalid_input, 'confidence interval overflow')
 	}
@@ -489,8 +486,8 @@ pub fn mann_whitney_u(baseline []f64, candidate []f64) !MannWhitneyResult {
 	for j := 0; j < n2; j++ {
 		cand_s[j] = candidate[j]
 	}
-	heapsort_f64(mut base_s)
-	heapsort_f64(mut cand_s)
+	introsort_f64(mut base_s)
+	introsort_f64(mut cand_s)
 
 	mut i := 0
 	mut j := 0
@@ -816,9 +813,8 @@ pub fn compare_samples(baseline []f64, candidate []f64, cfg CompareConfig) !Comp
 			}
 		}
 		if abs_valid {
-			heapsort_f64(mut boot_abs)
-			abs_lo := quantile_sorted_unchecked(boot_abs, 0.5 * cfg.alpha, .linear_r7)
-			abs_hi := quantile_sorted_unchecked(boot_abs, 1.0 - 0.5 * cfg.alpha, .linear_r7)
+			abs_lo, abs_hi := select_two_quantiles_inplace(mut boot_abs, 0.5 * cfg.alpha,
+				1.0 - 0.5 * cfg.alpha, .linear_r7)!
 			if math.is_finite(abs_lo) && math.is_finite(abs_hi) {
 				abs_diff_ci = ConfidenceInterval{
 					estimate:         abs_diff
@@ -831,9 +827,8 @@ pub fn compare_samples(baseline []f64, candidate []f64, cfg CompareConfig) !Comp
 			}
 		}
 		if undefined_boot == 0 && has_rel_change {
-			heapsort_f64(mut boot_rel)
-			rel_lo := quantile_sorted_unchecked(boot_rel, 0.5 * cfg.alpha, .linear_r7)
-			rel_hi := quantile_sorted_unchecked(boot_rel, 1.0 - 0.5 * cfg.alpha, .linear_r7)
+			rel_lo, rel_hi := select_two_quantiles_inplace(mut boot_rel, 0.5 * cfg.alpha,
+				1.0 - 0.5 * cfg.alpha, .linear_r7)!
 			if math.is_finite(rel_lo) && math.is_finite(rel_hi) {
 				rel_change_ci = ConfidenceInterval{
 					estimate:         rel_change
@@ -1191,8 +1186,7 @@ fn paired_ratio_draw(baseline []f64, candidate []f64, precomp []f64, estimator P
 				idx := int(rng.next_u64_bounded(n_u64)!)
 				draw_a[i] = precomp[idx]
 			}
-			heapsort_f64(mut draw_a)
-			est := quantile_sorted_unchecked(draw_a, 0.5, qmethod)
+			est := select_single_quantile_inplace(mut draw_a, 0.5, qmethod)
 			if !math.is_finite(est) || est <= 0.0 {
 				return errors.new_literal(err_overflow, .invalid_input, 'paired median ratio overflow')
 			}
@@ -1204,10 +1198,8 @@ fn paired_ratio_draw(baseline []f64, candidate []f64, precomp []f64, estimator P
 				draw_a[i] = baseline[idx]
 				draw_b[i] = candidate[idx]
 			}
-			heapsort_f64(mut draw_a)
-			heapsort_f64(mut draw_b)
-			med_a := quantile_sorted_unchecked(draw_a, 0.5, qmethod)
-			med_b := quantile_sorted_unchecked(draw_b, 0.5, qmethod)
+			med_a := select_single_quantile_inplace(mut draw_a, 0.5, qmethod)
+			med_b := select_single_quantile_inplace(mut draw_b, 0.5, qmethod)
 			if !math.is_finite(med_a) || med_a <= 0.0 || !math.is_finite(med_b) || med_b <= 0.0 {
 				return errors.new_literal(err_overflow, .invalid_input, 'paired median overflow')
 			}
@@ -1346,18 +1338,15 @@ pub fn compare_paired_ratios(baseline []f64, candidate []f64, cfg PairedRatioCon
 			for i := 0; i < n; i++ {
 				draw_a[i] = precomp[i]
 			}
-			heapsort_f64(mut draw_a)
-			ratio_est = quantile_sorted_unchecked(draw_a, 0.5, cfg.quantile_method)
+			ratio_est = select_single_quantile_inplace(mut draw_a, 0.5, cfg.quantile_method)
 		}
 		.ratio_of_medians {
 			for i := 0; i < n; i++ {
 				draw_a[i] = baseline[i]
 				draw_b[i] = candidate[i]
 			}
-			heapsort_f64(mut draw_a)
-			heapsort_f64(mut draw_b)
-			med_a := quantile_sorted_unchecked(draw_a, 0.5, cfg.quantile_method)
-			med_b := quantile_sorted_unchecked(draw_b, 0.5, cfg.quantile_method)
+			med_a := select_single_quantile_inplace(mut draw_a, 0.5, cfg.quantile_method)
+			med_b := select_single_quantile_inplace(mut draw_b, 0.5, cfg.quantile_method)
 			if !math.is_finite(med_a) || med_a <= 0.0 || !math.is_finite(med_b) || med_b <= 0.0 {
 				return errors.new_literal(err_overflow, .invalid_input, 'paired median point estimate overflow')
 			}
@@ -1407,12 +1396,9 @@ pub fn compare_paired_ratios(baseline []f64, candidate []f64, cfg PairedRatioCon
 		boot_ratios[r] = paired_ratio_draw(baseline, candidate, precomp, cfg.estimator,
 			cfg.quantile_method, mut draw_a, mut draw_b, mut draw_idx, mut rng)!
 	}
-	heapsort_f64(mut boot_ratios)
 
-	two_lo := quantile_sorted_unchecked(boot_ratios, 0.5 * cfg.alpha, .linear_r7)
-	two_hi := quantile_sorted_unchecked(boot_ratios, 1.0 - 0.5 * cfg.alpha, .linear_r7)
-	one_lo := quantile_sorted_unchecked(boot_ratios, cfg.alpha, .linear_r7)
-	one_hi := quantile_sorted_unchecked(boot_ratios, 1.0 - cfg.alpha, .linear_r7)
+	two_lo, one_lo, one_hi, two_hi := select_four_quantiles_inplace(mut boot_ratios,
+		0.5 * cfg.alpha, cfg.alpha, 1.0 - cfg.alpha, 1.0 - 0.5 * cfg.alpha, .linear_r7)!
 	if !math.is_finite(two_lo) || two_lo <= 0.0 || !math.is_finite(two_hi) || two_hi <= 0.0
 		|| !math.is_finite(one_lo) || one_lo <= 0.0 || !math.is_finite(one_hi) || one_hi <= 0.0 {
 		return errors.new_literal(err_overflow, .invalid_input, 'paired ratio bootstrap interval overflow')

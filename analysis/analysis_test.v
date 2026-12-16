@@ -1090,3 +1090,251 @@ fn test_holm_bonferroni_golden_ties_effects_and_negatives() {
 		assert g.original_index == 999 && g.raw_p_value == 0.42 && !g.valid
 	}
 }
+
+fn test_quantiles_into_golden_signed_zeros_overlap_and_negatives() {
+	// 1. Singleton, unsorted multi-rank with duplicates, and non-mutating input check.
+	single := [-0.0]
+	qs_single := [0.0, 0.5, 1.0]
+	mut dst_single := []f64{len: 4, cap: 4, init: 999.0}
+	defer {
+		unsafe {
+			single.free()
+			qs_single.free()
+			dst_single.free()
+		}
+	}
+	n_s := quantiles_into(single, qs_single, .linear_r7, mut dst_single) or { panic(err.msg()) }
+	assert n_s == 3
+	neg_zero_bits := u64(0x8000_0000_0000_0000)
+	assert math.f64_bits(dst_single[0]) == neg_zero_bits
+	assert math.f64_bits(dst_single[1]) == neg_zero_bits
+	assert math.f64_bits(dst_single[2]) == neg_zero_bits
+	assert dst_single[3] == 999.0 // trailing dst untouched
+
+	// 2. Mixed signed zeros: IEEE 754 totalOrder orders -0.0 < +0.0 regardless of input permutation.
+	neg_zero := math.f64_from_bits(neg_zero_bits)
+	sz_a := [0.0, neg_zero, 1.0, -1.0, 0.0, neg_zero]
+	sz_b := [neg_zero, 1.0, 0.0, neg_zero, -1.0, 0.0]
+	qs_sz := [0.0, 0.25, 0.5, 0.75, 1.0]
+	mut out_a := []f64{len: 5, cap: 5}
+	mut out_b := []f64{len: 5, cap: 5}
+	defer {
+		unsafe {
+			sz_a.free()
+			sz_b.free()
+			qs_sz.free()
+			out_a.free()
+			out_b.free()
+		}
+	}
+	// Sorted totalOrder: [-1.0, -0.0, -0.0, +0.0, +0.0, 1.0]
+	// nearest_rank indices for n=6: q=0->0(-1.0), q=0.25->ceil(1.5)-1=1(-0.0), q=0.5->2(-0.0), q=0.75->4(+0.0), q=1->5(1.0)
+	_ = quantiles_into(sz_a, qs_sz, .nearest_rank, mut out_a) or { panic(err.msg()) }
+	_ = quantiles_into(sz_b, qs_sz, .nearest_rank, mut out_b) or { panic(err.msg()) }
+	for i := 0; i < qs_sz.len; i++ {
+		assert math.f64_bits(out_a[i]) == math.f64_bits(out_b[i])
+	}
+	assert math.f64_bits(out_a[1]) == neg_zero_bits
+	assert math.f64_bits(out_a[2]) == neg_zero_bits
+	assert math.f64_bits(out_a[3]) == u64(0)
+
+	// linear_r7 on mixed signed zeros also permutation-invariant bit-for-bit.
+	_ = quantiles_into(sz_a, qs_sz, .linear_r7, mut out_a) or { panic(err.msg()) }
+	_ = quantiles_into(sz_b, qs_sz, .linear_r7, mut out_b) or { panic(err.msg()) }
+	for i := 0; i < qs_sz.len; i++ {
+		assert math.f64_bits(out_a[i]) == math.f64_bits(out_b[i])
+	}
+
+	// Overflow-safe linear_r7 interpolation when hi - lo overflows f64, plus signed-zero
+	// consistency between quantile_sorted and quantiles_into (IEEE 754 totalOrder: -0.0 < +0.0).
+	huge := [1e308, -1e308]
+	q_half := [0.5]
+	mut dst_huge := []f64{len: 1, cap: 1}
+	sz_bad := [0.0, neg_zero]
+	sz_good := [neg_zero, 0.0]
+	all_neg_z := [neg_zero, neg_zero]
+	mut dst_pair := []f64{len: 3, cap: 3}
+	defer {
+		unsafe {
+			huge.free()
+			q_half.free()
+			dst_huge.free()
+			sz_bad.free()
+			sz_good.free()
+			all_neg_z.free()
+			dst_pair.free()
+		}
+	}
+	_ = quantiles_into(huge, q_half, .linear_r7, mut dst_huge) or { panic(err.msg()) }
+	assert math.is_finite(dst_huge[0]) && math.abs(dst_huge[0]) < 1e295
+
+	// quantile_sorted rejects [+0.0, -0.0] under totalOrder and matches quantiles_into on [-0.0, +0.0].
+	if _ := quantile_sorted(sz_bad, 0.5, .nearest_rank) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	_ = quantiles_into(sz_bad, qs_single, .linear_r7, mut dst_pair) or { panic(err.msg()) }
+	for i := 0; i < qs_single.len; i++ {
+		qs_ref := quantile_sorted(sz_good, qs_single[i], .linear_r7) or { panic(err.msg()) }
+		assert math.f64_bits(dst_pair[i]) == math.f64_bits(qs_ref)
+	}
+	// Hand-calculated signed-zero boundary: [-0.0, -0.0] median -> -0.0 under nearest_rank,
+	// +0.0 under linear_r7 ((-0.0) + 0.5 * ((-0.0) - (-0.0)) == +0.0 in IEEE 754 RN).
+	_ = quantiles_into(all_neg_z, q_half, .nearest_rank, mut dst_huge) or { panic(err.msg()) }
+	assert math.f64_bits(dst_huge[0]) == neg_zero_bits
+	_ = quantiles_into(all_neg_z, q_half, .linear_r7, mut dst_huge) or { panic(err.msg()) }
+	assert math.f64_bits(dst_huge[0]) == u64(0)
+
+	// Canonical totalOrder trimmed_mean permutation invariance on mixed signed zeros:
+	// [+0.0, +0.0, -0.0] with trim_fraction = 0.4 (k = 1) retains index 1 -> +0.0 across all permutations.
+	tz0 := [0.0, 0.0, neg_zero]
+	tz1 := [0.0, neg_zero, 0.0]
+	tz2 := [neg_zero, 0.0, 0.0]
+	defer {
+		unsafe {
+			tz0.free()
+			tz1.free()
+			tz2.free()
+		}
+	}
+	tz_cfg := SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.4
+	}
+	s_tz0 := summarize(tz0, tz_cfg) or { panic(err.msg()) }
+	s_tz1 := summarize(tz1, tz_cfg) or { panic(err.msg()) }
+	s_tz2 := summarize(tz2, tz_cfg) or { panic(err.msg()) }
+	assert math.f64_bits(s_tz0.trimmed_mean) == u64(0)
+	assert math.f64_bits(s_tz1.trimmed_mean) == u64(0)
+	assert math.f64_bits(s_tz2.trimmed_mean) == u64(0)
+
+	// 3. Unsorted multi-rank with duplicates + non-mutating input slice verification.
+	unsorted := [50.0, 10.0, 40.0, 20.0, 30.0, 100.0, 60.0, 90.0, 70.0, 80.0]
+	saved := [50.0, 10.0, 40.0, 20.0, 30.0, 100.0, 60.0, 90.0, 70.0, 80.0]
+	qs_unsorted := [0.9, 0.5, 0.25, 0.5, 0.0, 1.0]
+	mut dst_u := []f64{len: 6, cap: 6}
+	defer {
+		unsafe {
+			unsorted.free()
+			saved.free()
+			qs_unsorted.free()
+			dst_u.free()
+		}
+	}
+	_ = quantiles_into(unsorted, qs_unsorted, .linear_r7, mut dst_u) or { panic(err.msg()) }
+	assert math.abs(dst_u[0] - 91.0) < 1e-12
+	assert math.abs(dst_u[1] - 55.0) < 1e-12
+	assert math.abs(dst_u[2] - 32.5) < 1e-12
+	assert math.f64_bits(dst_u[1]) == math.f64_bits(dst_u[3])
+	assert dst_u[4] == 10.0 && dst_u[5] == 100.0
+	for i := 0; i < unsorted.len; i++ {
+		assert math.f64_bits(unsorted[i]) == math.f64_bits(saved[i])
+	}
+
+	// 4. Overlap rejection (samples/dst and qs/dst) + fail-closed error atomicity.
+	mut shared := [0.25, 0.5, 0.75, 1.0]
+	mut dst_guard := [-77.0, -77.0, -77.0]
+	mut dst_small := [-77.0, -77.0]
+	bad_nan := [1.0, math.nan(), 3.0]
+	bad_inf := [1.0, math.inf(-1), 3.0]
+	bad_q_hi := [0.5, 1.01]
+	bad_q_lo := [-0.01, 0.5]
+	bad_q_nan := [0.5, math.nan()]
+	defer {
+		unsafe {
+			shared.free()
+			dst_guard.free()
+			dst_small.free()
+			bad_nan.free()
+			bad_inf.free()
+			bad_q_hi.free()
+			bad_q_lo.free()
+			bad_q_nan.free()
+		}
+	}
+	mut overlap_samples := unsafe { shared[..3] }
+	if _ := quantiles_into(shared, qs_single, .linear_r7, mut overlap_samples) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	mut overlap_qs := unsafe { shared[1..4] }
+	if _ := quantiles_into(unsorted, shared[..3], .linear_r7, mut overlap_qs) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	// Whole-dst trailing-tail overlap: dst[0..1] is disjoint from shared[1..3],
+	// but dst[1..3] aliases samples or qs -> must fail closed without writing dst[0].
+	mut tail_backing := [99.0, 0.25, 0.75]
+	defer {
+		unsafe { tail_backing.free() }
+	}
+	mut tail_dst := unsafe { tail_backing[0..3] }
+	if _ := quantiles_into(tail_backing[1..3], q_half, .linear_r7, mut tail_dst) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	if _ := quantiles_into(unsorted, tail_backing[1..2], .linear_r7, mut tail_dst) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	assert tail_backing[0] == 99.0 && tail_backing[1] == 0.25 && tail_backing[2] == 0.75
+	assert shared[0] == 0.25 && shared[1] == 0.5 && shared[2] == 0.75 && shared[3] == 1.0
+
+	if _ := quantiles_into(unsorted, qs_single, .unset, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_config)
+	}
+	if _ := quantiles_into([]f64{}, qs_single, .linear_r7, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_empty_samples)
+	}
+	if _ := quantiles_into(unsorted, []f64{}, .linear_r7, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_quantile)
+	}
+	if _ := quantiles_into(bad_nan, qs_single, .linear_r7, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_nan_or_inf)
+	}
+	if _ := quantiles_into(bad_inf, qs_single, .linear_r7, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_nan_or_inf)
+	}
+	if _ := quantiles_into(unsorted, bad_q_hi, .linear_r7, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_quantile)
+	}
+	if _ := quantiles_into(unsorted, bad_q_lo, .linear_r7, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_quantile)
+	}
+	if _ := quantiles_into(unsorted, bad_q_nan, .linear_r7, mut dst_guard) {
+		assert false
+	} else {
+		assert_err_code(err, err_invalid_quantile)
+	}
+	if _ := quantiles_into(unsorted, qs_single, .linear_r7, mut dst_small) {
+		assert false
+	} else {
+		assert_err_code(err, err_buffer_too_small)
+	}
+	for v in dst_guard {
+		assert v == -77.0
+	}
+	for v in dst_small {
+		assert v == -77.0
+	}
+}
