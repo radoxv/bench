@@ -95,9 +95,11 @@ closed with `err_buffer_too_small` if `dst.len` is insufficient.
   - `AllocTracker.record_alloc` and `record_free` check `u64` overflow and
     `bytes <= live_bytes` before mutating any field.
   - `CounterSet.open` rolls back all already-opened FDs if `.require_all` fails.
-  - `analysis.classify_outliers_into`, `analysis.holm_bonferroni_into`, and
+  - `analysis.quantiles_into`, `analysis.classify_outliers_into`,
+    `analysis.holm_bonferroni_into`, and
     `analysis.holm_bonferroni_with_effects_into` validate config, finite inputs,
-    lengths, and `dst.len` (`err_buffer_too_small`) before writing to `dst`.
+    lengths, non-overlapping destination buffers (where applicable), and
+    `dst.len` (`err_buffer_too_small`) before writing to `dst`.
   - `RunReport.copy_metric_into` and `PairedRunReport.copy_paired_metric_into`
     validate all samples, destination lengths, and non-overlapping buffers before
     writing to caller destinations.

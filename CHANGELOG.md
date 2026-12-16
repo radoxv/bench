@@ -4,6 +4,42 @@ All notable changes to `radoxv/bench` are documented in this file.
 
 ## [Unreleased]
 
+## 0.4.0
+
+- **`bench.analysis` (`analysis/analysis.v`, `analysis/distribution.v`, `analysis/compare.v`):**
+  add public `quantiles_into(samples, qs, method, mut dst) !int` backed by
+  recursive multi-quantile introselect (`O(N log(1 + min(K, N)) + K)` expected
+  under random inputs, `O(N log(1 + N) + K)` deterministic worst-case via
+  heapsort depth-limit fallback) using Bentley-McIlroy 3-way partitioning,
+  Tukey's ninther pivot selection, and an adaptive cutoff to 3-way introsort
+  for small `N` / dense `K`, with canonical IEEE 754 `totalOrder` on signed
+  zeros (`-0.0 < +0.0`), non-mutating input slices, whole-`dst` overlap
+  rejection, and error-atomic validation.
+- **`bench.analysis` (`analysis/distribution.v`, `analysis/compare.v`):**
+  replace full `heapsort_f64` calls on single-median hot paths
+  (`compute_mad_from_samples`, `bootstrap_median_draw`, `paired_ratio_draw`,
+  and point medians) with zero-allocation iterative introselect
+  (`select_adjacent_pair_inplace`), replace full sorting on 2–4 quantile paths
+  (`classify_outliers_into`, `confidence_interval`, `compare_samples`, and
+  `compare_paired_ratios`) with multi-quantile introselect (using a bounded
+  `defer`-freed rank buffer for `N > 24`), and upgrade full sorting in
+  `summarize` (preserving canonical sorted-order `trimmed_mean` summation) and
+  `mann_whitney_u` to 3-way `totalOrder` introsort.
+- **Signed-zero ordering consistency (`bench.analysis`):** unify all sorting,
+  selection, and `quantile_sorted` monotonicity checks on IEEE 754 `totalOrder`
+  (`-0.0 < +0.0`). On inputs without mixed `-0.0` and `+0.0`, all outputs remain
+  bit-for-bit identical to `0.3.0`; on inputs containing both `-0.0` and `+0.0`,
+  quantiles and single-element `trimmed_mean` sign bits are now canonical and
+  permutation-invariant (and `quantile_sorted` rejects `[+0.0, -0.0]` with
+  `err_invalid_config`).
+- **Verification & Contracts:** add 7 DRIFT cases for `quantiles_into`
+  (including sparse `N = 80` introselect + zero-pivot path and whole-`dst`
+  overlap rejection) in `.drift/contracts/bench-analysis.toml` (4 contracts /
+  81 cases total), extend `analysis/analysis_laws_test.v` with an independent
+  merge-sort `totalOrder` differential oracle (asserting bit-exact quantiles,
+  `trimmed_mean`, `mad`, and non-zero-base heapsort fallback across 20 sizes and
+  9 distributions), and exercise `quantiles_into` in `make ext-probe`.
+
 ## 0.3.0
 
 - **Root `bench` (`runner.v`):** add randomized, balanced paired A/B block

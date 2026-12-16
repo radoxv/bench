@@ -79,17 +79,16 @@ fn validate_summary_config(cfg SummaryConfig) ! {
 	}
 }
 
-fn quantile_sorted_unchecked(sorted []f64, q f64, method QuantileMethod) f64 {
-	n := sorted.len
-	if n == 1 {
-		return sorted[0]
+fn quantile_rank_bounds(n int, q f64, method QuantileMethod) (int, int) {
+	if n <= 1 {
+		return 0, 0
 	}
 	if method == .nearest_rank {
 		if q == 0.0 {
-			return sorted[0]
+			return 0, 0
 		}
 		if q == 1.0 {
-			return sorted[n - 1]
+			return n - 1, n - 1
 		}
 		mut idx := int(math.ceil(q * f64(n))) - 1
 		if idx < 0 {
@@ -98,7 +97,7 @@ fn quantile_sorted_unchecked(sorted []f64, q f64, method QuantileMethod) f64 {
 		if idx >= n {
 			idx = n - 1
 		}
-		return sorted[idx]
+		return idx, idx
 	}
 	h := f64(n - 1) * q
 	mut lo := int(math.floor(h))
@@ -106,12 +105,28 @@ fn quantile_sorted_unchecked(sorted []f64, q f64, method QuantileMethod) f64 {
 	if lo < 0 {
 		lo = 0
 	}
+	if lo >= n {
+		lo = n - 1
+	}
+	if hi < 0 {
+		hi = 0
+	}
 	if hi >= n {
 		hi = n - 1
 	}
+	return lo, hi
+}
+
+fn quantile_sorted_unchecked(sorted []f64, q f64, method QuantileMethod) f64 {
+	n := sorted.len
+	if n == 1 {
+		return sorted[0]
+	}
+	lo, hi := quantile_rank_bounds(n, q, method)
 	if lo == hi {
 		return sorted[lo]
 	}
+	h := f64(n - 1) * q
 	frac := h - f64(lo)
 	diff := sorted[hi] - sorted[lo]
 	if math.is_finite(diff) {
@@ -120,7 +135,139 @@ fn quantile_sorted_unchecked(sorted []f64, q f64, method QuantileMethod) f64 {
 	return sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-// quantile_sorted computes the q-quantile (0.0 <= q <= 1.0) of an already-sorted finite slice.
+fn select_single_quantile_inplace(mut work []f64, q f64, method QuantileMethod) f64 {
+	n := work.len
+	if n == 1 {
+		return work[0]
+	}
+	lo, hi := quantile_rank_bounds(n, q, method)
+	select_adjacent_pair_inplace(mut work, lo, hi)
+	return quantile_sorted_unchecked(work, q, method)
+}
+
+fn select_two_quantiles_inplace(mut work []f64, q0 f64, q1 f64, method QuantileMethod) !(f64, f64) {
+	n := work.len
+	if n <= 1 {
+		return work[0], work[0]
+	}
+	if n <= small_sort_cutoff {
+		insertion_sort_range_f64(mut work, 0, n - 1)
+	} else {
+		mut ranks := alloc_int_buf(4)!
+		defer {
+			unsafe { ranks.free() }
+		}
+		l0, h0 := quantile_rank_bounds(n, q0, method)
+		l1, h1 := quantile_rank_bounds(n, q1, method)
+		mut cnt := 0
+		ranks[cnt] = l0
+		cnt++
+		if h0 != l0 {
+			ranks[cnt] = h0
+			cnt++
+		}
+		ranks[cnt] = l1
+		cnt++
+		if h1 != l1 {
+			ranks[cnt] = h1
+			cnt++
+		}
+		select_ranks_inplace(mut work, mut ranks, cnt)
+	}
+	return quantile_sorted_unchecked(work, q0, method), quantile_sorted_unchecked(work,
+		q1, method)
+}
+
+fn select_three_quantiles_inplace(mut work []f64, q0 f64, q1 f64, q2 f64, method QuantileMethod) !(f64, f64, f64) {
+	n := work.len
+	if n <= 1 {
+		return work[0], work[0], work[0]
+	}
+	if n <= small_sort_cutoff {
+		insertion_sort_range_f64(mut work, 0, n - 1)
+	} else {
+		mut ranks := alloc_int_buf(6)!
+		defer {
+			unsafe { ranks.free() }
+		}
+		l0, h0 := quantile_rank_bounds(n, q0, method)
+		l1, h1 := quantile_rank_bounds(n, q1, method)
+		l2, h2 := quantile_rank_bounds(n, q2, method)
+		mut cnt := 0
+		ranks[cnt] = l0
+		cnt++
+		if h0 != l0 {
+			ranks[cnt] = h0
+			cnt++
+		}
+		ranks[cnt] = l1
+		cnt++
+		if h1 != l1 {
+			ranks[cnt] = h1
+			cnt++
+		}
+		ranks[cnt] = l2
+		cnt++
+		if h2 != l2 {
+			ranks[cnt] = h2
+			cnt++
+		}
+		select_ranks_inplace(mut work, mut ranks, cnt)
+	}
+	return quantile_sorted_unchecked(work, q0, method), quantile_sorted_unchecked(work,
+		q1, method), quantile_sorted_unchecked(work, q2, method)
+}
+
+fn select_four_quantiles_inplace(mut work []f64, q0 f64, q1 f64, q2 f64, q3 f64, method QuantileMethod) !(f64, f64, f64, f64) {
+	n := work.len
+	if n <= 1 {
+		return work[0], work[0], work[0], work[0]
+	}
+	if n <= small_sort_cutoff {
+		insertion_sort_range_f64(mut work, 0, n - 1)
+	} else {
+		mut ranks := alloc_int_buf(8)!
+		defer {
+			unsafe { ranks.free() }
+		}
+		l0, h0 := quantile_rank_bounds(n, q0, method)
+		l1, h1 := quantile_rank_bounds(n, q1, method)
+		l2, h2 := quantile_rank_bounds(n, q2, method)
+		l3, h3 := quantile_rank_bounds(n, q3, method)
+		mut cnt := 0
+		ranks[cnt] = l0
+		cnt++
+		if h0 != l0 {
+			ranks[cnt] = h0
+			cnt++
+		}
+		ranks[cnt] = l1
+		cnt++
+		if h1 != l1 {
+			ranks[cnt] = h1
+			cnt++
+		}
+		ranks[cnt] = l2
+		cnt++
+		if h2 != l2 {
+			ranks[cnt] = h2
+			cnt++
+		}
+		ranks[cnt] = l3
+		cnt++
+		if h3 != l3 {
+			ranks[cnt] = h3
+			cnt++
+		}
+		select_ranks_inplace(mut work, mut ranks, cnt)
+	}
+	return quantile_sorted_unchecked(work, q0, method), quantile_sorted_unchecked(work,
+		q1, method), quantile_sorted_unchecked(work, q2, method), quantile_sorted_unchecked(work,
+		q3, method)
+}
+
+// quantile_sorted computes the q-quantile (0.0 <= q <= 1.0) of an already-sorted finite slice
+// ordered under IEEE 754 totalOrder on signed zeros (-0.0 < +0.0).
 pub fn quantile_sorted(sorted []f64, q f64, method QuantileMethod) !f64 {
 	if method == .unset {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'unset quantile method')
@@ -130,11 +277,90 @@ pub fn quantile_sorted(sorted []f64, q f64, method QuantileMethod) !f64 {
 	}
 	validate_samples(sorted, 1)!
 	for i := 1; i < sorted.len; i++ {
-		if sorted[i] < sorted[i - 1] {
+		if f64_total_less(sorted[i], sorted[i - 1]) {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'sorted input must be non-decreasing')
 		}
 	}
 	return quantile_sorted_unchecked(sorted, q, method)
+}
+
+// quantiles_into computes the requested quantiles qs (each finite in [0.0, 1.0]) of unsorted
+// finite samples into dst[0..qs.len] without mutating samples or qs, using recursive
+// multi-quantile introselect (O(N log(1 + min(K, N)) + K) expected under random inputs,
+// O(N log(1 + N) + K) worst-case via heapsort depth-limit fallback) with IEEE 754
+// totalOrder on signed zeros (-0.0 < +0.0). Validates all preconditions and whole-slice
+// non-overlap of dst before mutating dst.
+pub fn quantiles_into(samples []f64, qs []f64, method QuantileMethod, mut dst []f64) !int {
+	if method == .unset {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'unset quantile method')
+	}
+	validate_samples(samples, 1)!
+	if qs.len == 0 {
+		return errors.new_literal(err_invalid_quantile, .invalid_input, 'quantiles must not be empty')
+	}
+	if qs.len > max_analysis_samples {
+		return errors.new_literal(err_limit_exceeded, .limit_exceeded, 'quantiles exceed max_analysis_samples')
+	}
+	for q in qs {
+		if !math.is_finite(q) || q < 0.0 || q > 1.0 {
+			return errors.new_literal(err_invalid_quantile, .invalid_input, 'quantile must be in [0.0, 1.0]')
+		}
+	}
+	if dst.len < qs.len {
+		return errors.new_literal(err_buffer_too_small, .invalid_input, 'destination buffer smaller than quantiles')
+	}
+	if f64_slices_overlap(samples, samples.len, dst, dst.len)
+		|| f64_slices_overlap(qs, qs.len, dst, dst.len) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'destination buffer must not overlap samples or quantiles')
+	}
+
+	n := samples.len
+	if n == 1 {
+		v := samples[0]
+		for i := 0; i < qs.len; i++ {
+			dst[i] = v
+		}
+		return qs.len
+	}
+
+	mut work := alloc_f64_buf(n)!
+	defer {
+		unsafe { work.free() }
+	}
+	for i := 0; i < n; i++ {
+		work[i] = samples[i]
+	}
+
+	if qs.len == 1 {
+		dst[0] = select_single_quantile_inplace(mut work, qs[0], method)
+		return 1
+	}
+
+	max_ranks := if method == .nearest_rank { qs.len } else { qs.len * 2 }
+	if n <= small_sort_cutoff || max_ranks * 4 >= n {
+		introsort_f64(mut work)
+	} else {
+		mut ranks := alloc_int_buf(max_ranks)!
+		defer {
+			unsafe { ranks.free() }
+		}
+		mut cnt := 0
+		for q in qs {
+			lo, hi := quantile_rank_bounds(n, q, method)
+			ranks[cnt] = lo
+			cnt++
+			if hi != lo {
+				ranks[cnt] = hi
+				cnt++
+			}
+		}
+		select_ranks_inplace(mut work, mut ranks, cnt)
+	}
+
+	for i := 0; i < qs.len; i++ {
+		dst[i] = quantile_sorted_unchecked(work, qs[i], method)
+	}
+	return qs.len
 }
 
 fn classify_sample_outlier(x f64, policy OutlierPolicy, q1 f64, q3 f64, iqr f64, med f64, mad f64) OutlierSeverity {
@@ -199,20 +425,19 @@ fn classify_sample_outlier(x f64, policy OutlierPolicy, q1 f64, q3 f64, iqr f64,
 	}
 }
 
-fn compute_mad_from_sorted(sorted []f64, med f64, method QuantileMethod) !f64 {
-	mut devs := alloc_f64_buf(sorted.len)!
+fn compute_mad_from_samples(samples []f64, med f64, method QuantileMethod) !f64 {
+	mut devs := alloc_f64_buf(samples.len)!
 	defer {
 		unsafe { devs.free() }
 	}
-	for i := 0; i < sorted.len; i++ {
-		d := math.abs(sorted[i] - med)
+	for i := 0; i < samples.len; i++ {
+		d := math.abs(samples[i] - med)
 		if !math.is_finite(d) {
 			return errors.new_literal(err_overflow, .invalid_input, 'mad deviation overflow')
 		}
 		devs[i] = d
 	}
-	heapsort_f64(mut devs)
-	return quantile_sorted_unchecked(devs, 0.5, method)
+	return select_single_quantile_inplace(mut devs, 0.5, method)
 }
 
 // summarize computes descriptive statistics, order statistics, and outlier counts for samples.
@@ -262,7 +487,8 @@ pub fn summarize(samples []f64, cfg SummaryConfig) !DistributionSummary {
 	for i := 0; i < samples.len; i++ {
 		sorted[i] = samples[i]
 	}
-	heapsort_f64(mut sorted)
+	// Full totalOrder sort preserves exact sorted summation order for trimmed_mean.
+	introsort_f64(mut sorted)
 
 	p05 := quantile_sorted_unchecked(sorted, 0.05, cfg.quantile_method)
 	p25 := quantile_sorted_unchecked(sorted, 0.25, cfg.quantile_method)
@@ -290,7 +516,7 @@ pub fn summarize(samples []f64, cfg SummaryConfig) !DistributionSummary {
 		}
 	}
 	trimmed_mean_val := m_trim.mean()!
-	mad_val := compute_mad_from_sorted(sorted, p50, cfg.quantile_method)!
+	mad_val := compute_mad_from_samples(sorted, p50, cfg.quantile_method)!
 
 	mut low_mild := 0
 	mut low_severe := 0
@@ -358,24 +584,21 @@ pub fn classify_outliers_into(samples []f64, cfg SummaryConfig, mut dst []Outlie
 		return 0
 	}
 
-	mut sorted := alloc_f64_buf(samples.len)!
+	mut work := alloc_f64_buf(samples.len)!
 	defer {
-		unsafe { sorted.free() }
+		unsafe { work.free() }
 	}
 	for i := 0; i < samples.len; i++ {
-		sorted[i] = samples[i]
+		work[i] = samples[i]
 	}
-	heapsort_f64(mut sorted)
 
-	q1 := quantile_sorted_unchecked(sorted, 0.25, cfg.quantile_method)
-	med := quantile_sorted_unchecked(sorted, 0.50, cfg.quantile_method)
-	q3 := quantile_sorted_unchecked(sorted, 0.75, cfg.quantile_method)
+	q1, med, q3 := select_three_quantiles_inplace(mut work, 0.25, 0.50, 0.75, cfg.quantile_method)!
 	iqr_val := q3 - q1
 	if !math.is_finite(iqr_val) {
 		return errors.new_literal(err_overflow, .invalid_input, 'iqr overflow')
 	}
 	mad_val := if cfg.outlier_policy == .modified_z_mad {
-		compute_mad_from_sorted(sorted, med, cfg.quantile_method)!
+		compute_mad_from_samples(samples, med, cfg.quantile_method)!
 	} else {
 		0.0
 	}

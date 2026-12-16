@@ -1,6 +1,6 @@
 drift = "0.3"
 id = "bench-analysis"
-intent = "Verify bench.analysis: distinct linear_r7 vs nearest_rank quantiles, error-atomic Tukey and MAD outlier classification, deterministic Lanczos/Lentz Student-t CDF and critical values, Welch t-test and Mann-Whitney U with consistent candidate-vs-baseline orientation and Cliff's delta, seeded with-replacement bootstrap CIs, strict per-rule compare_samples verdicts, paired ratio bootstrap with explicit estimands and one-sided vs two-sided bounds, and step-down Holm-Bonferroni multiple-testing correction with separate practical-effect gating."
+intent = "Verify bench.analysis: distinct linear_r7 vs nearest_rank quantiles, multi-quantile introselect with IEEE 754 signed-zero totalOrder and error-atomic validation, error-atomic Tukey and MAD outlier classification, deterministic Lanczos/Lentz Student-t CDF and critical values, Welch t-test and Mann-Whitney U with consistent candidate-vs-baseline orientation and Cliff's delta, seeded with-replacement bootstrap CIs, strict per-rule compare_samples verdicts, paired ratio bootstrap with explicit estimands and one-sided vs two-sided bounds, and step-down Holm-Bonferroni multiple-testing correction with separate practical-effect gating."
 
 [use]
 profile = "bench-api@1"
@@ -232,6 +232,79 @@ when.samples = [0.01, 1.25]
 when.float_input = 0.05
 then.ok = false
 then.error_code = "50214"
+then.category = "invalid_input"
+
+[cases.quantiles-into-multi-rank-parity-and-nonmutating]
+at = ["unit"]
+writes = ["out"]
+when.operation = "quantiles_into_multi_rank"
+when.samples = [50.0, 10.0, 40.0, 20.0, 30.0, 100.0, 60.0, 90.0, 70.0, 80.0]
+when.samples_b = [0.9, 0.5, 0.25, 0.0, 1.0]
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.float_output = 91.0
+then.float_secondary = 90.0
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.quantiles-into-signed-zero-total-order]
+at = ["unit"]
+writes = ["out"]
+when.operation = "quantiles_into_signed_zero"
+then.ok = true
+then.error_code = ""
+then.hex_output = "8000000000000000"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.quantiles-into-undersized-buffer-fails-atomic]
+at = ["unit"]
+writes = []
+when.operation = "quantiles_into_buffer_too_small"
+when.samples = [3.0, 1.0, 2.0]
+when.samples_b = [0.25, 0.5, 0.75]
+then.ok = false
+then.error_code = "50211"
+then.category = "invalid_input"
+
+[cases.quantiles-into-nan-sample-fails-atomic]
+at = ["unit"]
+writes = []
+when.operation = "quantiles_into_nan_sample"
+then.ok = false
+then.error_code = "50205"
+then.category = "invalid_input"
+
+[cases.quantiles-into-invalid-quantile-fails-atomic]
+at = ["unit"]
+writes = []
+when.operation = "quantiles_into_invalid_q"
+when.samples = [3.0, 1.0, 2.0]
+when.samples_b = [0.5, 1.25]
+then.ok = false
+then.error_code = "50207"
+then.category = "invalid_input"
+
+[cases.quantiles-into-sparse-introselect-parity]
+at = ["unit"]
+writes = ["out"]
+when.operation = "quantiles_into_sparse_introselect"
+when.int_input = 80
+when.samples_b = [0.95, 0.5, 0.25, 0.5, 0.1]
+then.ok = true
+then.error_code = ""
+then.int_output = 5
+then.hex_output = "8000000000000000"
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.quantiles-into-overlap-fails-atomic]
+at = ["unit"]
+writes = []
+when.operation = "quantiles_into_overlap_rejected"
+then.ok = false
+then.error_code = "50201"
 then.category = "invalid_input"
 
 [approval]

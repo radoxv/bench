@@ -27,4 +27,4 @@ Local verification targets all 4 modules across:
 - `make fmt`, `make vet`, `make test` (all unit, law, file-backed, and example suites)
 - `make lsan` (0 leaks under `-gc none` + GCC ASan/LSan/UBSan across all tests and examples)
 - `make lint` (`vlint` schema v2 semantic rules with `gc_none = true`, 0 errors and warnings)
-- `make bridge-provenance`, `make drift-check`, and `make drift-gate` (targets 4 contracts / 74 cases with fresh contract mutants; requires owner `drift approve` and fresh driver execution before claiming verified status).
+- `make bridge-provenance`, `make drift-check`, and `make drift-gate` (targets 4 contracts / 81 cases with fresh contract mutants; requires owner `drift approve` and fresh driver execution before claiming verified status).

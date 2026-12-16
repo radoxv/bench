@@ -1,7 +1,7 @@
 Module {
 	name: 'bench'
 	description: 'Explicit-policy benchmarking, hardware/OS performance counters, statistical regression analysis, and versioned baselines for V'
-	version: '0.3.0'
+	version: '0.4.0'
 	license: 'MIT'
 	author: 'Lukasz Radkiewicz'
 	repo_url: 'https://github.com/radoxv/bench'
