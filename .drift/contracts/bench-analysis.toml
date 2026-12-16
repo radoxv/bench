@@ -308,7 +308,7 @@ then.error_code = "50201"
 then.category = "invalid_input"
 
 [approval]
-behavior_ref = "dr2b:93034a41b84d"
+behavior_ref = "dr2b:63848f9b82a4"
 assurance_ref = "dr2a:8ed29cbcb67f"
 by = "Lukasz Radkiewicz"
-at = 2026-12-15T08:37:59Z
+at = 2026-12-16T15:06:37Z
