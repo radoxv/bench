@@ -40,8 +40,6 @@ static inline void bench_clobber_memory(void) {
 #include <intrin.h>
 #endif
 
-static volatile uint64_t bench_blackbox_sink = 0;
-
 static inline void bench_clobber_memory(void) {
 #if defined(_MSC_VER)
 	_ReadWriteBarrier();
@@ -82,7 +80,8 @@ static inline void bench_black_box_bytes(const void *ptr, uint64_t len) {
 		acc ^= (uint64_t)bytes[0];
 		acc ^= ((uint64_t)bytes[len - 1] << 8);
 	}
-	bench_blackbox_sink = bench_blackbox_sink ^ acc;
+	volatile uint64_t sink = acc;
+	(void)sink;
 	bench_clobber_memory();
 }
 

@@ -1016,6 +1016,149 @@ fn test_compare_series_rejects_invalid_protocol_and_empty_samples() {
 	}
 }
 
+fn test_compare_series_rejects_invalid_analysis_config_even_on_gate_mismatch() {
+	protocol := RunProtocol{
+		warmup_policy:   .disabled
+		batch_policy:    .fixed_iters
+		overhead_policy: .disabled
+		quality_policy:  .disabled
+		counter_policy:  .disabled
+		alloc_policy:    .disabled
+	}
+	values := [100.0, 100.0, 100.0, 100.0, 100.0]
+	defer {
+		unsafe { values.free() }
+	}
+	env_a := make_manual_env(.manual_virtual)
+	env_b := capture_environment(EnvironmentConfig{
+		os_label:        'linux'
+		toolchain_label: 'v-gcc'
+		memory_mode:     compiled_memory_mode()
+		build_profile:   .release_prod
+		clock_kind:      .manual_virtual
+		machine_tag:     'other-host'
+	}) or { panic(err) }
+	unit := new_functional_unit(1, 'op') or { panic(err) }
+	s_a := CompareSeries{
+		name:      new_label('a') or { panic(err) }
+		env:       env_a
+		unit:      unit
+		protocol:  protocol
+		values:    values
+		available: true
+		valid:     true
+	}
+	s_b := CompareSeries{
+		name:      new_label('b') or { panic(err) }
+		env:       env_b
+		unit:      unit
+		protocol:  protocol
+		values:    values
+		available: true
+		valid:     true
+	}
+
+	// Unset analysis fields must fail closed even when env_compat fails under .mark_inconclusive.
+	bad_unset := BenchCompareConfig{
+		metric:          .ns_per_op
+		analysis:        analysis.CompareConfig{
+			direction: .lower_is_better
+		}
+		env_policy:      .strict_identical
+		quality_policy:  .unchecked_acknowledged
+		mismatch_policy: .mark_inconclusive
+	}
+	if _ := compare_series(s_a, s_b, bad_unset) {
+		assert false
+	} else {
+		assert err.code() == analysis.err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Invalid alpha must fail closed with analysis.err_invalid_confidence even on gate mismatch.
+	bad_alpha := BenchCompareConfig{
+		metric:          .ns_per_op
+		analysis:        analysis.CompareConfig{
+			...default_compare_analysis_cfg(.lower_is_better)
+			alpha: 0.9
+		}
+		env_policy:      .strict_identical
+		quality_policy:  .unchecked_acknowledged
+		mismatch_policy: .mark_inconclusive
+	}
+	if _ := compare_series(s_a, s_b, bad_alpha) {
+		assert false
+	} else {
+		assert err.code() == analysis.err_invalid_confidence
+		errors.destroy_error(err)
+	}
+
+	// Same fail-closed enforcement through bench.compare() on live RunReports.
+	wall := clock.parse('2026-01-01T00:00:00Z') or { panic(err) }
+	mut mclk := clock.new_manual_clock(wall, 1000) or { panic(err) }
+	defer {
+		mclk.destroy()
+	}
+	clk_src := mclk.monotonic_source() or { panic(err) }
+	mut st_a := &TestWorkState{
+		clk:     mclk
+		has_clk: true
+		step_ns: 100
+	}
+	defer {
+		unsafe { free(st_a) }
+	}
+	ca := new_case(CaseConfig{
+		name:       'cmp.live.a'
+		unit:       unit
+		env:        env_a
+		func:       bench_work_basic
+		hook_scope: .none
+		user_data:  voidptr(st_a)
+	}) or { panic(err) }
+	cb := new_case(CaseConfig{
+		name:       'cmp.live.b'
+		unit:       unit
+		env:        env_b
+		func:       bench_work_basic
+		hook_scope: .none
+		user_data:  voidptr(st_a)
+	}) or { panic(err) }
+	rcfg := RunConfig{
+		clock:                 clk_src
+		warmup_policy:         .disabled
+		batch_policy:          .fixed_iters
+		iters_per_sample:      1
+		sample_count:          5
+		max_total_duration_ns: 1_000_000
+		overhead_policy:       .disabled
+		summary_config:        default_summary_cfg()
+		quality_policy:        .disabled
+		counter_policy:        .disabled
+		alloc_policy:          .disabled
+	}
+	mut ra := run(ca, rcfg) or { panic(err) }
+	defer {
+		ra.destroy()
+	}
+	mut rb := run(cb, rcfg) or { panic(err) }
+	defer {
+		rb.destroy()
+	}
+	if _ := compare(&ra, &rb, bad_unset) {
+		assert false
+	} else {
+		assert err.code() == analysis.err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := compare(&ra, &rb, bad_alpha) {
+		assert false
+	} else {
+		assert err.code() == analysis.err_invalid_confidence
+		errors.destroy_error(err)
+	}
+}
+
 fn test_digest_only_and_mixed_quality_gates() {
 	wall := clock.parse('2026-01-01T00:00:00Z') or { panic(err) }
 	mut mclk := clock.new_manual_clock(wall, 1000) or { panic(err) }

@@ -4,6 +4,48 @@ All notable changes to `radoxv/bench` are documented in this file.
 
 ## [Unreleased]
 
+- **`bench.analysis` (`analysis/compare.v`, `analysis/distribution.v`, `analysis/student_t.v`):**
+  guard `.welch_and_threshold` `abs_diff_ci` and `rel_change_ci` against
+  non-finite `±Inf` bounds before marking intervals valid and drive Welch
+  verdicts from the exact scaled CI difference; expose
+  `CompareConfig.validate()` with positive enum allow-lists and reject
+  unrepresentable tail `alpha` / `level` values (`1.0 - alpha` outside
+  `(0.5, 1.0)` or `1.0 - 0.5 * alpha >= 1.0`) consistently across
+  `compare_samples`, `confidence_interval`, and `compare_paired_ratios`; unify
+  mean, trimmed mean, bootstrap mean draws, and two-pass exact-summed scaled
+  dispersion across `summarize`, `confidence_interval`, `welch_t_test`, and
+  `compare_samples` using Shewchuk exact summation (`ExactSum`) with Dekker
+  106-bit mean decomposition and power-of-two scaling (permutation-invariant
+  across wide cancellation spans such as `[1e36, 1e16, 1, -1e16, -1e36]`,
+  grouped `3*2^51` clusters, wide bootstrap intervals `[-1e36, -1]`, subnormal
+  `[2^-1074, 2^-1073]` CIs and mixed-scale comparisons, and `welch_t_test` up
+  to `1e308`); eliminate `lgamma` / `1 - x` catastrophic cancellation in
+  cancellation in `student_t_two_sided_p`, `student_t_cdf`, and
+  `student_t_critical` at large `df` (`1e6..1e12`); and raise the
+  `student_t_critical` upper bracket cap to `math.max_f64` with log-space tail
+  bisection below `1e-290` (accurate down to `prob = 2^-1074`).
+- **Root `bench` (`bench.v`, `bench_blackbox.h`):** validate `cfg.analysis` via
+  `cfg.analysis.validate()` up front in `validate_bench_compare_config` so
+  invalid analysis configs fail closed even when an earlier gate triggers under
+  `mismatch_policy: .mark_inconclusive`; remove the shared non-atomic
+  `bench_blackbox_sink` global in the MSVC/TCC fallback of `bench_blackbox.h`
+  in favor of a stack-local volatile sink.
+- **`bench.counters` (`counters/alloc.v`):** enforce endpoint conservation
+  (`bytes_allocated - bytes_freed == live_bytes`, `peak_live_bytes >= live_bytes`)
+  and cumulative `peak_live_bytes` monotonicity in `diff_alloc` consistently
+  with `diff_allocator`.
+- **`bench.baseline` (`baseline/baseline.v`, `baseline/baseline_io.h`):** use
+  kernel-enforced exclusive temp file creation (`O_CREAT | O_EXCL` on POSIX,
+  `CREATE_NEW` on Windows) with reserved same-directory
+  `.rbnch-tmp.<hex_pid>.<hex_seq>.<hex_attempt>` staging names (rejecting
+  targets using the reserved staging prefix) and atomic/lock-free sequence
+  generation across GCC/Clang/MSVC/MinGW/TCC so existing `<path>.tmp` files are
+  never truncated, concurrent writers never collide or alias staging files, and
+  250-byte POSIX filenames stay within `NAME_MAX`; reject inconsistent summary
+  dispersion/sqrt/std_err/CV/spread-bounds/IQR/outlier-policy metadata,
+  warmup/calibrated-iter/overhead/alloc protocol mismatches, and invalid quality
+  payloads in both `decode` and `validate_for_encode`.
+
 ## 0.4.0
 
 - **`bench.analysis` (`analysis/analysis.v`, `analysis/distribution.v`, `analysis/compare.v`):**

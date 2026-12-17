@@ -277,6 +277,7 @@ fn validate_bench_compare_config(cfg BenchCompareConfig) ! {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'quality_tol and quality_mode must be zero unless require_score_within_tol')
 		}
 	}
+	cfg.analysis.validate()!
 }
 
 fn check_quality_equivalence(base QualityObservation, cand QualityObservation, cfg BenchCompareConfig) bool {

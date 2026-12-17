@@ -1,7 +1,6 @@
 module analysis
 
 import base.errors
-import kernels.stats
 import math
 
 pub enum QuantileMethod {
@@ -440,32 +439,380 @@ fn compute_mad_from_samples(samples []f64, med f64, method QuantileMethod) !f64 
 	return select_single_quantile_inplace(mut devs, 0.5, method)
 }
 
+fn scan_bounds(samples []f64) (f64, f64, f64) {
+	mut min_v := samples[0]
+	mut max_v := samples[0]
+	mut max_abs := math.abs(samples[0])
+	for i := 1; i < samples.len; i++ {
+		x := samples[i]
+		if f64_total_less(x, min_v) {
+			min_v = x
+		}
+		if f64_total_less(max_v, x) {
+			max_v = x
+		}
+		ax := math.abs(x)
+		if ax > max_abs {
+			max_abs = ax
+		}
+	}
+	return min_v, max_v, max_abs
+}
+
+fn choose_scale_exp(max_abs f64) int {
+	if max_abs > 1e290 {
+		return -100
+	}
+	if max_abs > 0.0 && max_abs < 1e-290 {
+		return 100
+	}
+	return 0
+}
+
+fn choose_pair_scale_exp(max_abs_a f64, max_abs_b f64) int {
+	hi := math.max(max_abs_a, max_abs_b)
+	lo := math.min(max_abs_a, max_abs_b)
+	if hi > 1e290 {
+		return -100
+	}
+	if lo > 0.0 && lo < 1e-290 && hi < 1e250 {
+		return 100
+	}
+	if hi > 0.0 && hi < 1e-290 {
+		return 100
+	}
+	return 0
+}
+
+// ExactSum implements Shewchuk's adaptive non-overlapping floating-point expansion
+// (the same exact summation algorithm as Python's math.fsum) on a fixed stack buffer
+// (0 heap allocs), guaranteeing 0.5-ULP exactness and permutation invariance across
+// arbitrary magnitude spans such as [1e36, 1e16, 1, -1e16, -1e36].
+struct ExactSum {
+mut:
+	partials [128]f64
+	len      int
+}
+
+fn (mut es ExactSum) add(x_in f64) {
+	mut x := x_in
+	if x == 0.0 {
+		return
+	}
+	mut i := 0
+	for j := 0; j < es.len; j++ {
+		mut y := es.partials[j]
+		if math.abs(x) < math.abs(y) {
+			tmp := x
+			x = y
+			y = tmp
+		}
+		hi := x + y
+		lo := y - (hi - x)
+		if lo != 0.0 {
+			es.partials[i] = lo
+			i++
+		}
+		x = hi
+	}
+	if i < 128 {
+		es.partials[i] = x
+		i++
+	} else {
+		es.partials[127] += x
+	}
+	es.len = i
+}
+
+fn (es ExactSum) total_with_sticky(sticky f64) f64 {
+	if es.len == 0 {
+		return 0.0
+	}
+	mut hi := es.partials[es.len - 1]
+	for j := es.len - 2; j >= 0; j-- {
+		yr := es.partials[j]
+		x := hi
+		hi = x + yr
+		lo := yr - (hi - x)
+		if lo != 0.0 {
+			next_sign := if j > 0 { es.partials[j - 1] } else { sticky }
+			if (lo < 0.0 && next_sign < 0.0) || (lo > 0.0 && next_sign > 0.0) {
+				y := lo * 2.0
+				adj := hi + y
+				if y == adj - hi {
+					hi = adj
+				}
+			}
+			break
+		}
+	}
+	return hi
+}
+
+fn (es ExactSum) total() f64 {
+	return es.total_with_sticky(0.0)
+}
+
+// TwoBandSum keeps exact Shewchuk expansions in two non-overflowing, non-subnormal bands:
+// |x| >= 2^-500 scaled by 2^-60 (es_hi) and |x| < 2^-500 scaled by 2^+150 (es_lo).
+// Retaining the un-divided sums allows exact pre-division mean differences
+// (n_a * S_B - n_b * S_A) / (n_a * n_b) without 106-bit quotient truncation.
+struct TwoBandSum {
+mut:
+	es_hi ExactSum
+	es_lo ExactSum
+	n     int
+}
+
+fn split_26_bits(v f64) (f64, f64) {
+	hi := math.f64_from_bits(math.f64_bits(v) & u64(0xffff_ffff_f800_0000))
+	return hi, v - hi
+}
+
+fn two_band_sum_samples(samples []f64) TwoBandSum {
+	split := math.ldexp(1.0, -500)
+	mut tb := TwoBandSum{
+		n: samples.len
+	}
+	for x in samples {
+		if x == 0.0 {
+			continue
+		}
+		if math.abs(x) >= split {
+			tb.es_hi.add(math.ldexp(x, -60))
+		} else {
+			tb.es_lo.add(math.ldexp(x, 150))
+		}
+	}
+	return tb
+}
+
+fn add_scaled_term(mut es_hi ExactSum, mut es_lo ExactSum, v f64, exp int) bool {
+	if !math.is_finite(v) {
+		return false
+	}
+	if v == 0.0 {
+		return true
+	}
+	if math.abs(v) >= math.ldexp(1.0, exp - 500) {
+		sv := math.ldexp(v, -60 - exp)
+		if !math.is_finite(sv) {
+			return false
+		}
+		es_hi.add(sv)
+	} else {
+		sv := math.ldexp(v, 150 - exp)
+		if !math.is_finite(sv) {
+			return false
+		}
+		es_lo.add(sv)
+	}
+	return true
+}
+
+fn finalize_two_band_total(es_hi ExactSum, es_lo ExactSum) (f64, int) {
+	if es_hi.len == 0 {
+		if es_lo.len == 0 {
+			return 0.0, 0
+		}
+		return es_lo.total(), 150
+	}
+	if es_lo.len == 0 {
+		return es_hi.total(), -60
+	}
+	h_tot := es_hi.total()
+	if math.abs(h_tot) < 1e-100 {
+		mut merged := ExactSum{}
+		for i := 0; i < es_lo.len; i++ {
+			merged.add(es_lo.partials[i])
+		}
+		for i := 0; i < es_hi.len; i++ {
+			merged.add(math.ldexp(es_hi.partials[i], 210))
+		}
+		return merged.total(), 150
+	}
+	l_tot := es_lo.total()
+	return es_hi.total_with_sticky(l_tot), -60
+}
+
+fn (tb TwoBandSum) scaled_mean() (f64, int) {
+	v, exp := finalize_two_band_total(tb.es_hi, tb.es_lo)
+	return v / f64(tb.n), exp
+}
+
+fn two_band_mean_to_f64_clamped(tb TwoBandSum, min_v f64, max_v f64) !f64 {
+	v, exp := tb.scaled_mean()
+	mut mean_val := if exp != 0 { math.ldexp(v, -exp) } else { v }
+	if !math.is_finite(mean_val) {
+		return errors.new_literal(err_overflow, .invalid_input, 'mean overflow')
+	}
+	if mean_val < min_v {
+		mean_val = min_v
+	} else if mean_val > max_v {
+		mean_val = max_v
+	}
+	return mean_val
+}
+
+// two_band_mean_diff computes mean(cand) - mean(base) = (n_base * S_cand - n_cand * S_base) / (n_base * n_cand)
+// directly on exact Shewchuk expansions before division, avoiding repeating-quotient cancellation errors.
+fn two_band_mean_diff(base TwoBandSum, cand TwoBandSum) (f64, int) {
+	na := f64(base.n)
+	nb := f64(cand.n)
+	mut d_hi := ExactSum{}
+	mut d_lo := ExactSum{}
+	for i := 0; i < cand.es_hi.len; i++ {
+		ph, pl := split_26_bits(cand.es_hi.partials[i])
+		d_hi.add(ph * na)
+		d_hi.add(pl * na)
+	}
+	for i := 0; i < cand.es_lo.len; i++ {
+		ph, pl := split_26_bits(cand.es_lo.partials[i])
+		d_lo.add(ph * na)
+		d_lo.add(pl * na)
+	}
+	for i := 0; i < base.es_hi.len; i++ {
+		ph, pl := split_26_bits(base.es_hi.partials[i])
+		d_hi.add(-(ph * nb))
+		d_hi.add(-(pl * nb))
+	}
+	for i := 0; i < base.es_lo.len; i++ {
+		ph, pl := split_26_bits(base.es_lo.partials[i])
+		d_lo.add(-(ph * nb))
+		d_lo.add(-(pl * nb))
+	}
+	v, exp := finalize_two_band_total(d_hi, d_lo)
+	return v / (na * nb), exp
+}
+
+fn two_band_mean_add_scaled(tb TwoBandSum, term f64, term_exp int) (f64, int, bool) {
+	if !math.is_finite(term) {
+		return 0.0, 0, false
+	}
+	mut es_hi := tb.es_hi
+	mut es_lo := tb.es_lo
+	nf := f64(tb.n)
+	th, tl := split_26_bits(term)
+	if !add_scaled_term(mut es_hi, mut es_lo, th * nf, term_exp)
+		|| !add_scaled_term(mut es_hi, mut es_lo, tl * nf, term_exp) {
+		return 0.0, 0, false
+	}
+	v, exp := finalize_two_band_total(es_hi, es_lo)
+	res := v / nf
+	return res, exp, math.is_finite(res)
+}
+
+fn scaled_sum2(a f64, a_exp int, b f64, b_exp int) (f64, int, bool) {
+	mut es_hi := ExactSum{}
+	mut es_lo := ExactSum{}
+	if !add_scaled_term(mut es_hi, mut es_lo, a, a_exp)
+		|| !add_scaled_term(mut es_hi, mut es_lo, b, b_exp) {
+		return 0.0, 0, false
+	}
+	v, exp := finalize_two_band_total(es_hi, es_lo)
+	return v, exp, math.is_finite(v)
+}
+
+fn scaled_ratio(num f64, num_exp int, den f64, den_exp int) f64 {
+	if num == 0.0 {
+		return 0.0
+	}
+	nm, ne := math.frexp(num)
+	dm, de := math.frexp(den)
+	return math.ldexp(nm / dm, (ne - de) + (den_exp - num_exp))
+}
+
+// exact_mean_hi_lo_scaled computes a 106-bit (mean_hi, mean_lo) mean representation in
+// 2^scale_exp coordinates using Shewchuk ExactSum and an FMA-immune bit-mask split (no
+// anchor subtraction loss on wide negative/positive intervals such as [-1e36, -1]).
+fn exact_mean_hi_lo_scaled(samples []f64, scale_exp int) (f64, f64) {
+	mut es := ExactSum{}
+	for x in samples {
+		xs := if scale_exp != 0 { math.ldexp(x, scale_exp) } else { x }
+		es.add(xs)
+	}
+	nf := f64(samples.len)
+	mean_hi := es.total() / nf
+	m_hi, m_lo := split_26_bits(mean_hi)
+	mut res := ExactSum{}
+	for i := 0; i < es.len; i++ {
+		res.add(es.partials[i])
+	}
+	res.add(-(m_hi * nf))
+	res.add(-(m_lo * nf))
+	mean_lo := res.total() / nf
+	return mean_hi, mean_lo
+}
+
+// accurate_sample_std_and_var returns (std_dev_scaled, std_dev_unscaled, variance_unscaled).
+// Uses ExactSum for squared normalized deviations (permutation-invariant) and keeps
+// std_dev_scaled in 2^scale_exp coordinates to avoid premature subnormal underflow on [u, 2u].
+fn accurate_sample_std_and_var(samples []f64, mean_hi f64, mean_lo f64, scale_exp int) !(f64, f64, f64) {
+	if samples.len < 2 {
+		return 0.0, 0.0, 0.0
+	}
+	mut max_dev := 0.0
+	for x in samples {
+		xs := if scale_exp != 0 { math.ldexp(x, scale_exp) } else { x }
+		d := math.abs((xs - mean_hi) - mean_lo)
+		if d > max_dev {
+			max_dev = d
+		}
+	}
+	if !math.is_finite(max_dev) {
+		return errors.new_literal(err_overflow, .invalid_input, 'variance overflow')
+	}
+	if max_dev == 0.0 {
+		return 0.0, 0.0, 0.0
+	}
+	mut ss_sum := ExactSum{}
+	for x in samples {
+		xs := if scale_exp != 0 { math.ldexp(x, scale_exp) } else { x }
+		u := ((xs - mean_hi) - mean_lo) / max_dev
+		ss_sum.add(u * u)
+	}
+	inv_df := ss_sum.total() / f64(samples.len - 1)
+	std_dev_scaled := math.sqrt(inv_df) * max_dev
+	std_dev_val := if scale_exp != 0 {
+		math.ldexp(std_dev_scaled, -scale_exp)
+	} else {
+		std_dev_scaled
+	}
+	var_scaled := inv_df * max_dev * max_dev
+	var_val := if scale_exp != 0 {
+		math.ldexp(var_scaled, -2 * scale_exp)
+	} else {
+		var_scaled
+	}
+	if !math.is_finite(std_dev_scaled) {
+		return errors.new_literal(err_overflow, .invalid_input, 'std_dev overflow')
+	}
+	return std_dev_scaled, std_dev_val, var_val
+}
+
 // summarize computes descriptive statistics, order statistics, and outlier counts for samples.
 pub fn summarize(samples []f64, cfg SummaryConfig) !DistributionSummary {
 	validate_summary_config(cfg)!
 	validate_samples(samples, 1)!
 
-	mut m := stats.new_moments(.reject)!
-	for x in samples {
-		m.add(x) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_overflow, .invalid_input, 'moments overflow')
-		}
-	}
-	mean_val := m.mean()!
-	min_val := m.min()!
-	max_val := m.max()!
+	min_val, max_val, max_abs := scan_bounds(samples)
+	scale_exp := choose_scale_exp(max_abs)
+	mean_tb := two_band_sum_samples(samples)
+	mean_val := two_band_mean_to_f64_clamped(mean_tb, min_val, max_val)!
 	has_dispersion := samples.len >= 2
 	mut variance_val := 0.0
 	mut std_dev_val := 0.0
 	mut std_err_val := 0.0
 	if has_dispersion {
-		variance_val = m.variance(1)!
-		if !math.is_finite(variance_val) {
+		mean_hi, mean_lo := exact_mean_hi_lo_scaled(samples, scale_exp)
+		sd_s, sd, vv := accurate_sample_std_and_var(samples, mean_hi, mean_lo, scale_exp)!
+		if !math.is_finite(vv) {
 			return errors.new_literal(err_overflow, .invalid_input, 'variance overflow')
 		}
-		std_dev_val = math.sqrt(variance_val)
-		std_err_val = std_dev_val / math.sqrt(f64(samples.len))
+		variance_val = vv
+		std_dev_val = sd
+		se_s := sd_s / math.sqrt(f64(samples.len))
+		std_err_val = if scale_exp != 0 { math.ldexp(se_s, -scale_exp) } else { se_s }
 		if !math.is_finite(std_dev_val) || !math.is_finite(std_err_val) {
 			return errors.new_literal(err_overflow, .invalid_input, 'dispersion overflow')
 		}
@@ -508,14 +855,10 @@ pub fn summarize(samples []f64, cfg SummaryConfig) !DistributionSummary {
 	if samples.len - 2 * k < 1 {
 		k = (samples.len - 1) / 2
 	}
-	mut m_trim := stats.new_moments(.reject)!
-	for i := k; i < samples.len - k; i++ {
-		m_trim.add(sorted[i]) or {
-			errors.destroy_error(err)
-			return errors.new_literal(err_overflow, .invalid_input, 'trimmed mean overflow')
-		}
-	}
-	trimmed_mean_val := m_trim.mean()!
+	trim_slice := unsafe { sorted[k..samples.len - k] }
+	t_min, t_max, _ := scan_bounds(trim_slice)
+	t_tb := two_band_sum_samples(trim_slice)
+	trimmed_mean_val := two_band_mean_to_f64_clamped(t_tb, t_min, t_max)!
 	mad_val := compute_mad_from_samples(sorted, p50, cfg.quantile_method)!
 
 	mut low_mild := 0

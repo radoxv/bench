@@ -94,20 +94,14 @@ fn betacf(a f64, b f64, x f64) f64 {
 	return h
 }
 
-fn betainc(x f64, a f64, b f64) f64 {
-	if x <= 0.0 {
-		return 0.0
+fn lgamma_half_diff(a f64) f64 {
+	if a >= 64.0 {
+		inv_a := 1.0 / a
+		inv_a2 := inv_a * inv_a
+		return 0.5 * math.log(a) +
+			inv_a * (-0.125 + inv_a2 * ((1.0 / 192.0) + inv_a2 * ((-1.0 / 640.0) + inv_a2 * (17.0 / 14336.0))))
 	}
-	if x >= 1.0 {
-		return 1.0
-	}
-	log_bt := lgamma_lanczos(a + b) - lgamma_lanczos(a) - lgamma_lanczos(b) + a * math.log(x) +
-		b * math.log(1.0 - x)
-	bt := if log_bt < -745.0 { 0.0 } else { math.exp(log_bt) }
-	if x < (a + 1.0) / (a + b + 2.0) {
-		return bt * betacf(a, b, x) / a
-	}
-	return 1.0 - bt * betacf(b, a, 1.0 - x) / b
+	return lgamma_lanczos(a + 0.5) - lgamma_lanczos(a)
 }
 
 fn student_t_two_sided_p_unchecked(t f64, df f64) f64 {
@@ -115,20 +109,45 @@ fn student_t_two_sided_p_unchecked(t f64, df f64) f64 {
 		return 1.0
 	}
 	abs_t := math.abs(t)
+	// Fisher / Abramowitz-Stegun 26.7.5 asymptotic expansion avoids lgamma and 1-x cancellation at large df.
+	if df >= 1e6 && abs_t <= 40.0 {
+		x2 := abs_t * abs_t
+		if x2 * x2 <= 0.005 * df {
+			phi := math.exp(-0.5 * x2) / math.sqrt(2.0 * math.pi)
+			g1 := abs_t * (x2 + 1.0) / 4.0
+			g2 := abs_t * (((3.0 * x2 - 7.0) * x2 - 5.0) * x2 - 3.0) / 96.0
+			g3 := abs_t * (((((x2 - 11.0) * x2 + 14.0) * x2 + 6.0) * x2 - 3.0) * x2 - 15.0) / 384.0
+			inv_df := 1.0 / df
+			corr := 2.0 * phi * inv_df * (g1 + inv_df * (g2 + inv_df * g3))
+			p := math.erfc(abs_t / math.sqrt(2.0)) + corr
+			return math.min(1.0, math.max(0.0, p))
+		}
+	}
 	r := abs_t / math.sqrt(df)
+	if r == 0.0 {
+		return 1.0
+	}
+	a := 0.5 * df
+	b := 0.5
 	if r > 1e100 {
 		log_x := math.log(df) - 2.0 * math.log(abs_t)
-		a := 0.5 * df
-		b := 0.5
-		lbeta := lgamma_lanczos(a) + lgamma_lanczos(b) - lgamma_lanczos(a + b)
-		log_p := a * log_x - math.log(a) - lbeta
+		log_p := a * log_x - math.log(a) + lgamma_half_diff(a) - 0.5 * math.log(math.pi)
 		if log_p < -745.0 {
 			return 0.0
 		}
 		return math.min(1.0, math.max(0.0, math.exp(log_p)))
 	}
-	x := 1.0 / (1.0 + r * r)
-	mut p := betainc(x, 0.5 * df, 0.5)
+	r2 := r * r
+	x := 1.0 / (1.0 + r2)
+	y := r2 / (1.0 + r2)
+	log_bt := lgamma_half_diff(a) - 0.5 * math.log(math.pi) - (a + 0.5) * math.log1p(r2) +
+		math.log(r)
+	bt := if log_bt < -745.0 { 0.0 } else { math.exp(log_bt) }
+	mut p := if r2 * (a + 1.0) > 1.5 {
+		bt * betacf(a, b, x) / a
+	} else {
+		1.0 - bt * betacf(b, a, y) / b
+	}
 	if p < 0.0 {
 		p = 0.0
 	}
@@ -167,6 +186,36 @@ pub fn student_t_cdf(t f64, df f64) !f64 {
 	return student_t_cdf_unchecked(t, df)
 }
 
+fn student_t_log_half_tail(t f64, df f64) f64 {
+	if t == 0.0 {
+		return -math.ln2
+	}
+	abs_t := math.abs(t)
+	r := abs_t / math.sqrt(df)
+	a := 0.5 * df
+	b := 0.5
+	if r > 1e100 {
+		log_x := math.log(df) - 2.0 * math.log(abs_t)
+		return a * log_x - math.log(a) + lgamma_half_diff(a) - 0.5 * math.log(math.pi) - math.ln2
+	}
+	p := student_t_two_sided_p_unchecked(abs_t, df)
+	if p >= 1e-290 {
+		return math.log(0.5 * p)
+	}
+	r2 := r * r
+	x := 1.0 / (1.0 + r2)
+	log_bt := lgamma_half_diff(a) - 0.5 * math.log(math.pi) - (a + 0.5) * math.log1p(r2) +
+		math.log(r)
+	return log_bt + math.log(0.5 * betacf(a, b, x) / a)
+}
+
+fn student_t_half_tail_gt(t f64, df f64, tail f64, use_log bool, log_tail f64) bool {
+	if use_log {
+		return student_t_log_half_tail(t, df) > log_tail
+	}
+	return 0.5 * student_t_two_sided_p_unchecked(t, df) > tail
+}
+
 // student_t_critical returns the inverse Student-t CDF for prob strictly in (0.0, 1.0).
 pub fn student_t_critical(prob f64, df f64) !f64 {
 	if !math.is_finite(prob) || prob <= 0.0 || prob >= 1.0 {
@@ -178,22 +227,25 @@ pub fn student_t_critical(prob f64, df f64) !f64 {
 	}
 	sign := if prob < 0.5 { -1.0 } else { 1.0 }
 	tail := if prob < 0.5 { prob } else { 1.0 - prob }
+	use_log := tail < 1e-290
+	log_tail := if use_log { math.log(tail) } else { 0.0 }
 	mut lo := 0.0
 	mut hi := 1.0
 	for _ in 0 .. 1100 {
-		if 0.5 * student_t_two_sided_p_unchecked(hi, df) <= tail {
+		if !student_t_half_tail_gt(hi, df, tail, use_log, log_tail) {
 			break
 		}
 		lo = hi
-		if hi >= 1e300 {
+		if hi >= math.max_f64 {
 			return errors.new_literal(err_overflow, .invalid_input, 'student_t_critical quantile exceeds representable range')
 		}
-		hi *= 2.0
-		if hi > 1e300 {
-			hi = 1e300
+		if hi > math.max_f64 * 0.5 {
+			hi = math.max_f64
+		} else {
+			hi *= 2.0
 		}
 	}
-	if 0.5 * student_t_two_sided_p_unchecked(hi, df) > tail {
+	if student_t_half_tail_gt(hi, df, tail, use_log, log_tail) {
 		return errors.new_literal(err_overflow, .invalid_input, 'student_t_critical quantile exceeds representable range')
 	}
 	for _ in 0 .. 120 {
@@ -201,7 +253,7 @@ pub fn student_t_critical(prob f64, df f64) !f64 {
 		if mid == lo || mid == hi {
 			break
 		}
-		if 0.5 * student_t_two_sided_p_unchecked(mid, df) > tail {
+		if student_t_half_tail_gt(mid, df, tail, use_log, log_tail) {
 			lo = mid
 		} else {
 			hi = mid
