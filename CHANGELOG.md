@@ -2,8 +2,7 @@
 
 All notable changes to `radoxv/bench` are documented in this file.
 
-## [Unreleased]
-
+## 0.4.1
 - **`bench.analysis` (`analysis/compare.v`, `analysis/distribution.v`, `analysis/student_t.v`):**
   guard `.welch_and_threshold` `abs_diff_ci` and `rel_change_ci` against
   non-finite `±Inf` bounds before marking intervals valid and drive Welch

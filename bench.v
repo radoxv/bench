@@ -5,7 +5,7 @@ import bench.analysis
 import check.numerics
 import math
 
-pub const version = '0.4.0'
+pub const version = '0.4.1'
 pub const max_label_len = 64
 pub const max_run_samples = 25_000
 
