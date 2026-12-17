@@ -934,6 +934,70 @@ fn test_alloc_tracker_lifecycle_and_errors() {
 		return
 	}
 	assert d_neg.net_live_bytes_delta == min_i64
+
+	// Cumulative peak_live_bytes regression within the same tracker/epoch fails closed.
+	s_peak_hi := AllocSnapshot{
+		available:       true
+		tracker_id:      99
+		epoch:           1
+		alloc_count:     2
+		free_count:      2
+		bytes_allocated: 512
+		bytes_freed:     512
+		live_bytes:      0
+		peak_live_bytes: 512
+		valid:           true
+	}
+	s_peak_lo := AllocSnapshot{
+		available:       true
+		tracker_id:      99
+		epoch:           1
+		alloc_count:     2
+		free_count:      2
+		bytes_allocated: 512
+		bytes_freed:     512
+		live_bytes:      0
+		peak_live_bytes: 256
+		valid:           true
+	}
+	if _ := diff_alloc(s_peak_hi, s_peak_lo) {
+		assert false
+	} else {
+		expect_err_code(err, err_counter_overflow)
+	}
+
+	// Impossible endpoint snapshots (live > peak or bytes_allocated - bytes_freed != live) fail closed.
+	s_live_gt_peak := AllocSnapshot{
+		available:       true
+		tracker_id:      99
+		epoch:           1
+		alloc_count:     1
+		bytes_allocated: 8
+		live_bytes:      8
+		peak_live_bytes: 4
+		valid:           true
+	}
+	if _ := diff_alloc(s_zero, s_live_gt_peak) {
+		assert false
+	} else {
+		expect_err_code(err, err_snapshot_mismatch)
+	}
+	s_bad_conserv := AllocSnapshot{
+		available:       true
+		tracker_id:      99
+		epoch:           1
+		alloc_count:     1
+		bytes_allocated: 100
+		bytes_freed:     20
+		live_bytes:      50
+		peak_live_bytes: 100
+		valid:           true
+	}
+	if _ := diff_alloc(s_zero, s_bad_conserv) {
+		assert false
+	} else {
+		expect_err_code(err, err_snapshot_mismatch)
+	}
 }
 
 fn test_budget_gauge() {

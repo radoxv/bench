@@ -13,6 +13,8 @@ import memory
 
 #include "@DIR/baseline_io.h"
 
+fn C.bench_baseline_pid() u64
+fn C.bench_baseline_next_seq() u64
 fn C.bench_baseline_mkdir_single(path &char) i32
 fn C.bench_baseline_write_atomic(path &char, tmp_path &char, data &u8, len u64) i32
 fn C.bench_baseline_read_file(path &char, dst &u8, cap u64, out_len &u64) i32
@@ -21,6 +23,7 @@ fn C.bench_baseline_fmt_f64(v f64, buf &char, cap u32) i32
 
 const bench_io_ok = i32(0)
 const bench_io_too_large = i32(2)
+const bench_io_exists = i32(3)
 
 pub const wire_magic = 'RBNCH001'
 pub const schema_version = u16(1)
@@ -402,6 +405,18 @@ fn compute_payload_len(b &Baseline) !int {
 	return int(n)
 }
 
+fn round_half_to_even_nonneg(x f64) f64 {
+	f := math.floor(x)
+	frac := x - f
+	if frac > 0.5 {
+		return f + 1.0
+	}
+	if frac < 0.5 {
+		return f
+	}
+	return if math.mod(f, 2.0) == 0.0 { f } else { f + 1.0 }
+}
+
 fn summary_wire_error(s analysis.DistributionSummary) string {
 	if s.has_dispersion != (s.count >= 2) {
 		return 'invalid summary dispersion flag'
@@ -430,6 +445,117 @@ fn summary_wire_error(s analysis.DistributionSummary) string {
 	if s.cv_valid && (!s.has_dispersion || s.mean == 0.0) {
 		return 'invalid cv_valid flag'
 	}
+	if !s.has_dispersion && (s.variance != 0.0 || s.std_dev != 0.0 || s.std_err != 0.0) {
+		return 'non-zero dispersion without has_dispersion'
+	}
+	if s.has_dispersion {
+		if s.variance >= 1e-300 {
+			exp_sd := math.sqrt(s.variance)
+			if math.abs(s.std_dev - exp_sd) > 1e-12 * exp_sd {
+				return 'std_dev does not match sqrt(variance)'
+			}
+		} else {
+			sd_z := math.ldexp(s.std_dev, 537)
+			var_u := math.ldexp(s.variance, 1074)
+			if !math.is_finite(sd_z)
+				|| math.abs(sd_z * sd_z - var_u) > 0.5 + 4e-12 * math.max(1.0, var_u) {
+				return 'std_dev does not match sqrt(variance)'
+			}
+		}
+		exp_se := s.std_dev / math.sqrt(f64(s.count))
+		if exp_se >= 1e-300 {
+			if math.abs(s.std_err - exp_se) > 1e-12 * exp_se {
+				return 'std_err does not match std_dev / sqrt(count)'
+			}
+		} else if math.abs(s.std_err - exp_se) > math.max(1e-12 * exp_se, 4.0 * math.ldexp(1.0,
+			-1074)) {
+			return 'std_err does not match std_dev / sqrt(count)'
+		}
+		if s.min < s.max {
+			raw_range := s.max - s.min
+			// Downward ULP at s.max (> 0 since s.min >= 0 and s.min < s.max) matches the
+			// coarsest representable spacing inside [s.min, s.max]. Above 1 ULP, n == 2 uses
+			// the exact closed-form Welford floor sqrt(0.5 * (1 - ulp/r)) * r; n > 2 uses
+			// max(0.25, 1 - 3/sqrt(r/ulp)). In the subnormal variance regime (< 1e-300),
+			// legacy Welford variance = m2 / (n - 1) satisfies m2 <= floor(min(S + 0.5*(n-1), 2*S))
+			// (since round_to_even(t) <= min(t + 0.5, 2*t) for all t >= 0) and single-step
+			// delta*delta2 <= ((n-1)/n)*raw_range^2.
+			max_ulp := s.max - math.f64_from_bits(math.f64_bits(s.max) - 1)
+			eps_u := if s.count == 2 { 0.5 } else { 1.0 }
+			if raw_range > max_ulp {
+				sd_lo := if s.count == 2 {
+					raw_range * math.sqrt(0.5 * (1.0 - max_ulp / raw_range))
+				} else {
+					r_ulps := raw_range / max_ulp
+					factor := math.max(0.25, 1.0 - 3.0 / math.sqrt(r_ulps))
+					(raw_range * factor) / math.sqrt(2.0 * f64(s.count - 1))
+				}
+				mut sd_lo_min := sd_lo * 0.99
+				if sd_lo_min < 1e-150 && (s.variance > 0.0 || s.std_dev == 0.0) {
+					lo_z := math.ldexp(sd_lo_min, 537)
+					lo_z2 := lo_z * lo_z - eps_u
+					sd_lo_min = if lo_z2 > 0.0 { math.ldexp(math.sqrt(lo_z2), -537) } else { 0.0 }
+				}
+				if math.is_finite(sd_lo_min) && sd_lo_min > 0.0 && s.std_dev < sd_lo_min {
+					return 'std_dev below minimum possible spread'
+				}
+			}
+			mut sd_hi := if s.count == 2 {
+				raw_range * math.sqrt(0.5 * (1.0 + max_ulp / raw_range)) * 1.01
+			} else {
+				half_lo := f64(s.count / 2)
+				half_hi := f64(s.count - s.count / 2)
+				exact_max_sd := raw_range * math.sqrt((half_lo * half_hi) / (f64(s.count) * f64(s.count - 1)))
+				r_ulps := raw_range / max_ulp
+				// Exact Popoviciu maximum with Welford drift allowance, capped at worst-case stagnated SD <= raw_range.
+				math.min(raw_range * 1.005, exact_max_sd * (1.01 + 0.5 * f64(s.count) / r_ulps))
+			}
+			if s.variance > 0.0 && sd_hi < 1e-150 {
+				nf1 := f64(s.count - 1)
+				hi_z := math.ldexp(sd_hi, 537)
+				s_u := nf1 * (hi_z * hi_z)
+				mut m2_max := math.floor(math.min(s_u + 0.5 * nf1, 2.0 * s_u))
+				r_z := math.ldexp(raw_range, 537)
+				ulp_z := math.ldexp(max_ulp, 537)
+				if r_z * ((nf1 / f64(s.count)) * r_z + ulp_z) <= 0.5 {
+					m2_max = 0.0
+				}
+				var_max_u := round_half_to_even_nonneg(m2_max / nf1)
+				if s.variance > math.ldexp(var_max_u, -1074) {
+					return 'variance exceeds Popoviciu upper bound'
+				}
+				sd_hi_q := if var_max_u > 0.0 {
+					math.ldexp(math.sqrt(var_max_u), -537)
+				} else {
+					0.0
+				}
+				if sd_hi_q > sd_hi {
+					sd_hi = sd_hi_q
+				}
+			}
+			if math.is_finite(sd_hi) && sd_hi > 0.0 && s.std_dev > sd_hi {
+				return 'std_dev exceeds Popoviciu upper bound'
+			}
+		}
+		if s.cv_valid {
+			exp_cv := s.std_dev / math.abs(s.mean)
+			if !math.is_finite(exp_cv)
+				|| (exp_cv == 0.0 && s.cv != 0.0)
+				|| (exp_cv > 0.0 && math.abs(s.cv - exp_cv) > 1e-12 * exp_cv) {
+				return 'cv does not match std_dev / |mean|'
+			}
+		}
+	}
+	if s.min == s.max && (s.variance != 0.0 || s.std_dev != 0.0 || s.std_err != 0.0
+		|| s.iqr != 0.0 || s.mad != 0.0 || s.cv != 0.0 || s.total_outliers != 0) {
+		return 'non-zero spread or outliers for constant summary'
+	}
+	if math.f64_bits(s.iqr) != math.f64_bits(s.p75 - s.p25) {
+		return 'iqr does not match p75 - p25'
+	}
+	if !s.cv_valid && s.cv != 0.0 {
+		return 'non-zero cv without cv_valid'
+	}
 	counts := [s.low_mild_outliers, s.low_severe_outliers, s.high_mild_outliers,
 		s.high_severe_outliers]!
 	mut sum := 0
@@ -441,6 +567,9 @@ fn summary_wire_error(s analysis.DistributionSummary) string {
 	}
 	if sum != s.total_outliers || sum > s.count {
 		return 'outlier count mismatch'
+	}
+	if s.outlier_policy == .none && s.total_outliers != 0 {
+		return 'outliers present with outlier_policy none'
 	}
 	return ''
 }
@@ -481,8 +610,19 @@ fn (b &Baseline) validate_for_encode() ! {
 		|| b.env.logical_cores() > max_i32 || b.env.physical_cores() > max_i32 {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'baseline timestamp or environment cannot be encoded')
 	}
+	if b.calibrated_iters_per_sample == 0
+		|| (b.protocol.warmup_policy == .disabled && b.warmup_iters_executed != 0)
+		|| (b.protocol.warmup_policy != .disabled && b.warmup_iters_executed == 0)
+		|| b.has_overhead != (b.protocol.overhead_policy != .disabled)
+		|| (!b.has_overhead && b.overhead_per_sample_ns != 0)
+		|| b.alloc_bytes_per_op_summary.valid != (b.protocol.alloc_policy == .attach_tracker) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'inconsistent baseline run metadata')
+	}
 	if (b.quality.passed && !b.quality.checked)
-		|| (b.quality.has_score && !math.is_finite(b.quality.score)) {
+		|| (b.protocol.quality_policy == .require_pass && (!b.quality.checked || !b.quality.passed))
+		|| !math.is_finite(b.quality.score)
+		|| (!b.quality.has_score && b.quality.score != 0.0)
+		|| (!b.quality.has_digest && b.quality.output_digest != 0) {
 		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid baseline quality observation')
 	}
 	if !summary_can_encode(b.ns_per_op_summary)
@@ -1154,6 +1294,14 @@ pub fn decode(data []u8) !Baseline {
 	total_elapsed_ns := get_u64_le(payload, p + 24)
 	work_sink := get_u64_le(payload, p + 32)
 	p += 40
+	if calibrated_iters == 0
+		|| (protocol.warmup_policy == .disabled && warmup_iters != 0)
+		|| (protocol.warmup_policy != .disabled && warmup_iters == 0)
+		|| has_overhead != (protocol.overhead_policy != .disabled)
+		|| (!has_overhead && overhead_ns != 0)
+		|| has_alloc_summary != (protocol.alloc_policy == .attach_tracker) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'inconsistent baseline run metadata')
+	}
 
 	// 7. QualityObservation (16 bytes)
 	if payload.len - p < 16 {
@@ -1162,8 +1310,10 @@ pub fn decode(data []u8) !Baseline {
 	q_digest := get_u64_le(payload, p)
 	q_score := get_f64_le(payload, p + 8)
 	p += 16
-	if quality_has_score && !math.is_finite(q_score) {
-		return errors.new_literal(err_corrupt_baseline, .corrupt, 'non-finite quality score')
+	if (protocol.quality_policy == .require_pass && (!quality_checked || !quality_passed))
+		|| !math.is_finite(q_score) || (!quality_has_score && q_score != 0.0)
+		|| (!quality_has_digest && q_digest != 0) {
+		return errors.new_literal(err_corrupt_baseline, .corrupt, 'invalid quality observation payload')
 	}
 	quality := bench.QualityObservation{
 		checked:       quality_checked
@@ -1276,10 +1426,18 @@ pub fn decode(data []u8) !Baseline {
 	}
 }
 
+fn is_path_sep(b u8) bool {
+	$if windows {
+		return b == `/` || b == `\\`
+	} $else {
+		return b == `/`
+	}
+}
+
 fn ensure_parent_dirs(path string) ! {
 	mut last_sep := -1
 	for i := 0; i < path.len; i++ {
-		if path[i] == `/` || path[i] == `\\` {
+		if is_path_sep(path[i]) {
 			last_sep = i
 		}
 	}
@@ -1296,7 +1454,7 @@ fn ensure_parent_dirs(path string) ! {
 	}
 
 	for i := 1; i <= last_sep; i++ {
-		is_sep := i == last_sep || path[i] == `/` || path[i] == `\\`
+		is_sep := i == last_sep || is_path_sep(path[i])
 		if !is_sep {
 			continue
 		}
@@ -1328,25 +1486,103 @@ fn alloc_c_path(path string) ![]u8 {
 	return cpath
 }
 
-fn alloc_c_tmp_path(path string) ![]u8 {
-	if path == '' {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'path must not be empty')
+fn format_u64_hex(val u64, mut out [16]u8) int {
+	hex := '0123456789abcdef'
+	if val == 0 {
+		out[0] = `0`
+		return 1
 	}
+	mut rev := [16]u8{}
+	mut n := 0
+	mut v := val
+	for v > 0 {
+		rev[n] = hex[int(v & 0x0f)]
+		n++
+		v >>= 4
+	}
+	for i := 0; i < n; i++ {
+		out[i] = rev[n - 1 - i]
+	}
+	return n
+}
+
+fn parent_prefix_len(path string) int {
+	mut last_sep := -1
 	for i := 0; i < path.len; i++ {
-		if path[i] == 0 {
-			return errors.new_literal(err_invalid_config, .invalid_input, 'path contains NUL byte')
+		b := path[i]
+		$if windows {
+			if b == `/` || b == `\\` || (i == 1 && b == `:`) {
+				last_sep = i
+			}
+		} $else {
+			if b == `/` {
+				last_sep = i
+			}
 		}
 	}
-	mut cpath := []u8{len: path.len + 5, cap: path.len + 5}
-	for i := 0; i < path.len; i++ {
-		cpath[i] = path[i]
+	if last_sep < 0 {
+		return 0
 	}
-	cpath[path.len] = `.`
-	cpath[path.len + 1] = `t`
-	cpath[path.len + 2] = `m`
-	cpath[path.len + 3] = `p`
-	cpath[path.len + 4] = 0
-	return cpath
+	return last_sep + 1
+}
+
+const staging_prefix = '.rbnch-tmp.'
+
+fn to_lower_ascii(b u8) u8 {
+	if b >= `A` && b <= `Z` {
+		return b + 32
+	}
+	return b
+}
+
+fn basename_has_staging_prefix(path string, dir_len int) bool {
+	if path.len - dir_len < staging_prefix.len {
+		return false
+	}
+	for i := 0; i < staging_prefix.len; i++ {
+		if to_lower_ascii(path[dir_len + i]) != staging_prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Writes "<parent_dir>.rbnch-tmp.<hex_pid>.<hex_seq>.<hex_attempt>\0" into dst.
+// Keeping the staging basename short (<= 48 bytes including NUL) ensures NAME_MAX (255) safety even
+// when basename(path) itself is up to 255 bytes, while staying in the same directory for atomic rename.
+fn write_c_tmp_path(path string, dir_len int, pid u64, seq u64, attempt u64, mut dst []u8) {
+	mut pid_buf := [16]u8{}
+	pid_len := format_u64_hex(pid, mut pid_buf)
+	mut seq_buf := [16]u8{}
+	seq_len := format_u64_hex(seq, mut seq_buf)
+	mut att_buf := [16]u8{}
+	att_len := format_u64_hex(attempt, mut att_buf)
+	mut p := 0
+	for i := 0; i < dir_len; i++ {
+		dst[p] = path[i]
+		p++
+	}
+	for i := 0; i < staging_prefix.len; i++ {
+		dst[p] = staging_prefix[i]
+		p++
+	}
+	for i := 0; i < pid_len; i++ {
+		dst[p] = pid_buf[i]
+		p++
+	}
+	dst[p] = `.`
+	p++
+	for i := 0; i < seq_len; i++ {
+		dst[p] = seq_buf[i]
+		p++
+	}
+	dst[p] = `.`
+	p++
+	for i := 0; i < att_len; i++ {
+		dst[p] = att_buf[i]
+		p++
+	}
+	dst[p] = 0
 }
 
 // save_file encodes b and writes it atomically to path, creating missing parent directories.
@@ -1355,9 +1591,9 @@ pub fn save_file(path string, b &Baseline) ! {
 	defer {
 		unsafe { cpath.free() }
 	}
-	mut ctmp := alloc_c_tmp_path(path)!
-	defer {
-		unsafe { ctmp.free() }
+	dir_len := parent_prefix_len(path)
+	if basename_has_staging_prefix(path, dir_len) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'path basename uses reserved baseline staging prefix')
 	}
 	if b == unsafe { nil } || !b.is_valid() {
 		return errors.new_literal(err_uninitialized, .invalid_input, 'invalid or uninitialized baseline')
@@ -1372,12 +1608,27 @@ pub fn save_file(path string, b &Baseline) ! {
 
 	ensure_parent_dirs(path)!
 
-	rc := unsafe {
-		C.bench_baseline_write_atomic(&char(&cpath[0]), &char(&ctmp[0]), &buf[0], u64(n))
+	// Max staging basename: ".rbnch-tmp." (11) + 16 + "." (1) + 16 + "." (1) + 2 + NUL (1) = 48 <= 64.
+	tmp_cap := dir_len + 64
+	mut ctmp := []u8{len: tmp_cap, cap: tmp_cap}
+	defer {
+		unsafe { ctmp.free() }
 	}
-	if rc != bench_io_ok {
-		return errors.new_literal(err_io_failed, .unavailable, 'failed to write baseline file')
+	pid := C.bench_baseline_pid()
+	for attempt := u64(0); attempt < 64; attempt++ {
+		seq := C.bench_baseline_next_seq()
+		write_c_tmp_path(path, dir_len, pid, seq, attempt, mut ctmp)
+		rc := unsafe {
+			C.bench_baseline_write_atomic(&char(&cpath[0]), &char(&ctmp[0]), &buf[0], u64(n))
+		}
+		if rc == bench_io_ok {
+			return
+		}
+		if rc != bench_io_exists {
+			return errors.new_literal(err_io_failed, .unavailable, 'failed to write baseline file')
+		}
 	}
+	return errors.new_literal(err_io_failed, .unavailable, 'failed to create unique temp file for baseline')
 }
 
 // load_file reads a baseline file from path and decodes it with full validation.

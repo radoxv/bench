@@ -110,7 +110,6 @@ Rather than duplicating primitives, `radoxv/bench` reuses lower layers directly:
 - `memory` checked arithmetic and array metadata caps.
 - `kernels.cpu` (`features`, `topology`, `cache_info`) for machine
   fingerprinting without duplicating CPUID/sysfs/Win32 probes.
-- `kernels.stats.Moments` for numerically stable online mean/variance/min/max.
 - `kernels.units` (`Unit`, `Dimension`, `Quantity`, `Rate`) for dimensional
   functional units and typed throughput/latency outputs.
 - `kernels.bits` (`crc32c`) for hardware-accelerated/scalar Castagnoli

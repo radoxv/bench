@@ -505,7 +505,9 @@ pub fn compare_series(baseline CompareSeries, candidate CompareSeries, cfg Bench
      `.ns_per_op`/`.alloc_bytes_per_op`/`.allocs_per_op` require `.lower_is_better`,
      `.ops_per_sec`/`.bytes_per_sec` require `.higher_is_better`; `quality_tol`
      and `quality_mode` must be zero unless `quality_policy == .require_score_within_tol`,
-     and `.equal_any_nan` is forbidden for quality scores).
+     `.equal_any_nan` is forbidden for quality scores; and `cfg.analysis.validate()`
+     must succeed so invalid analysis policies fail closed before any gate
+     short-circuits under `.mark_inconclusive`).
   2. Validate both series before checking compatibility. `valid: true` does
      not bypass the non-empty sample requirement or `RunProtocol.validate()`,
      which rejects unset and unknown policy values with `err_invalid_config`

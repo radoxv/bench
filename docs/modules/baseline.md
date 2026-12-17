@@ -145,12 +145,16 @@ Trailer (4 bytes): `crc32c u32` LE computed via `kernels.bits.crc32c(...)` over
   metric normalization (`ns_per_op`, `ops_per_sec = 1e9 / ns_per_op`,
   `bytes_per_sec = ops_per_sec * bytes_per_op`, `alloc_bytes_per_op`), and
   delegates directly to `bench.compare_series(...)`.
-- `save_file` validates `path != ''` (and no interior NULs) and `b.is_valid()`,
+- `save_file` validates `path != ''` (no interior NULs, and basename does not
+  start with the reserved `.rbnch-tmp.` staging prefix) and `b.is_valid()`,
   creates missing parent directories recursively (Linux and Windows portable via
-  `baseline/baseline_io.h`), writes the full frame to `<path>.tmp` and
+  `baseline/baseline_io.h`), writes the full frame into an exclusively created
+  same-directory staging file (`.rbnch-tmp.<hex_pid>.<hex_seq>.<hex_attempt>`,
+  `O_CREAT | O_EXCL` on POSIX / `CREATE_NEW` on Windows, retrying on collisions
+  and keeping the staging basename short for `NAME_MAX = 255` targets), and
   atomically replaces `path` (`rename` on POSIX, `MoveFileExA` on Windows),
-  removing `<path>.tmp` on failure and releasing all temporary buffers without
-  leaks under `-gc none`.
+  removing its staging file on failure and releasing all temporary buffers
+  without leaks under `-gc none`.
 
 ## 3. Canonical Deterministic Formatting (`format.v`)
 

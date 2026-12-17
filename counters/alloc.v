@@ -225,6 +225,12 @@ fn checked_signed_u64_delta(start u64, end u64) !i64 {
 	return -i64(d)
 }
 
+fn alloc_snapshot_consistent(s AllocSnapshot) bool {
+	return s.bytes_allocated >= s.bytes_freed
+		&& (s.bytes_allocated - s.bytes_freed) == s.live_bytes
+		&& s.peak_live_bytes >= s.live_bytes
+}
+
 // diff_alloc computes an AllocDelta from start and end AllocSnapshots.
 pub fn diff_alloc(start AllocSnapshot, end AllocSnapshot) !AllocDelta {
 	if !start.valid || !end.valid {
@@ -237,8 +243,12 @@ pub fn diff_alloc(start AllocSnapshot, end AllocSnapshot) !AllocDelta {
 		|| start.epoch != end.epoch {
 		return errors.new_literal(err_snapshot_mismatch, .conflict, 'alloc snapshot tracker or epoch mismatch')
 	}
+	if !alloc_snapshot_consistent(start) || !alloc_snapshot_consistent(end) {
+		return errors.new_literal(err_snapshot_mismatch, .conflict, 'inconsistent alloc snapshot state')
+	}
 	if end.alloc_count < start.alloc_count || end.free_count < start.free_count
-		|| end.bytes_allocated < start.bytes_allocated || end.bytes_freed < start.bytes_freed {
+		|| end.bytes_allocated < start.bytes_allocated || end.bytes_freed < start.bytes_freed
+		|| end.peak_live_bytes < start.peak_live_bytes {
 		return errors.new_literal(err_counter_overflow, .invalid_input, 'alloc snapshot cumulative counter regression')
 	}
 	net := checked_signed_u64_delta(start.live_bytes, end.live_bytes)!

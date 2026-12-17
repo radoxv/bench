@@ -1,7 +1,7 @@
 # Module Specification — `bench.analysis`
 
 **Import:** `import bench.analysis`
-**Layer:** 0 (depends only on `base.errors`, `check`, `check.numerics`, `kernels`, `kernels.random`, `kernels.stats`, `kernels.units`, `math`, `memory`)
+**Layer:** 0 (depends only on `base.errors`, `check`, `kernels.random`, `math`, `memory`)
 **Files:** `analysis/analysis.v`, `analysis/distribution.v`, `analysis/student_t.v`, `analysis/compare.v`
 
 ## 1. Local Error Codes (`50200..50299`)
@@ -29,11 +29,13 @@ pub const err_invalid_p_value = 50214       // .invalid_input
 
 ## 2. Descriptive Summaries & Outlier Classification (`distribution.v`)
 
-Uses `kernels.stats.Moments` internally for numerically stable Chan/Welford
-`mean`, `variance`, `std_dev`, `min`, `max` together with exact sorted order
-statistics (`p05`..`p999`, `iqr`, `mad`, `trimmed_mean`). Never silently
-deletes outliers. `DistributionSummary` is a pure self-contained value struct
-that round-trips losslessly through `bench.baseline`.
+Uses Shewchuk exact summation (`ExactSum`) with Dekker 106-bit mean
+decomposition, power-of-two scaling, and two-pass exact-summed dispersion
+internally for permutation-invariant `mean`, `trimmed_mean`, `variance`,
+`std_dev`, `min`, `max` together with exact sorted order statistics
+(`p05`..`p999`, `iqr`, `mad`). Never silently deletes outliers.
+`DistributionSummary` is a pure self-contained value struct that round-trips
+losslessly through `bench.baseline`.
 
 ```v
 pub enum QuantileMethod {
@@ -131,13 +133,12 @@ pub fn classify_outliers_into(samples []f64, cfg SummaryConfig, mut dst []Outlie
   whole-slice non-overlap of `dst[0..dst.len]` against both `samples` and `qs`
   (`err_invalid_config`) before writing to `dst`.
 - `trimmed_mean`: `k = int(math.floor(trim_fraction * f64(n)))` dropped from
-  each tail (ensuring `n - 2 * k >= 1`), Chan/Welford mean over `sorted[k .. n - k]`.
-  `summarize` retains a full `totalOrder` 3-way introsort over `sorted` so
-  `trimmed_mean` preserves canonical sorted-order floating-point summation
-  (bit-identical to prior releases on all inputs without mixed `-0.0`/`+0.0`,
-  and now permutation-invariant on mixed signed zeros), while MAD
-  (`compute_mad_from_samples`), `classify_outliers_into`, and bootstrap
-  median/percentile paths use introselect without full sorting.
+  each tail (ensuring `n - 2 * k >= 1`), exact-summed mean over
+  `sorted[k .. n - k]`. `summarize` retains a full `totalOrder` 3-way introsort
+  over `sorted` so trimmed endpoints and signed-zero canonical order are
+  permutation-invariant, while MAD (`compute_mad_from_samples`),
+  `classify_outliers_into`, and bootstrap median/percentile paths use
+  introselect without full sorting.
 - `tukey_iqr`: uses `q1 = p25`, `q3 = p75`, `iqr = q3 - q1` computed via
   `cfg.quantile_method`. When `iqr == 0.0`, all values equal to `q1` are
   `.normal`, while values strictly outside are `.low_severe` / `.high_severe`.
@@ -266,12 +267,14 @@ pub:
 	decision_rule       DecisionRule
 	quantile_method     QuantileMethod
 	outlier_policy      OutlierPolicy
-	alpha               f64 // strictly in (0.0, 0.5); CI level is 1.0 - alpha
+	alpha               f64 // representable in (0.0, 0.5) so 1.0 - alpha in (0.5, 1.0) and 1.0 - 0.5 * alpha < 1.0
 	min_effect_ratio    f64 // finite >= 0.0 (e.g. 0.05 = 5%)
 	min_samples         int // 2..max_analysis_samples
 	bootstrap_seed      check.Seed
 	bootstrap_resamples int // 0 when rule forbids bootstrap; 100..max_bootstrap_resamples when required
 }
+
+pub fn (cfg CompareConfig) validate() !
 
 pub struct ComparisonStats {
 pub:

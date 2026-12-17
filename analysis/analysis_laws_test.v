@@ -2,7 +2,6 @@ module analysis
 
 import check
 import check.numerics
-import kernels.stats
 import math
 
 fn approx_tol(abs_tol f64, rel_tol f64) numerics.Tolerance {
@@ -975,13 +974,21 @@ fn test_law_multi_quantile_introselect_bit_exact_oracle() {
 		0.99, .linear_r7))
 	assert math.f64_bits(s_rep.p999) == math.f64_bits(oracle_quantile_from_sorted(sum_oracle,
 		0.999, .linear_r7))
-	// Bit-exact trimmed_mean verification over sorted totalOrder range [k .. n - k].
+	// Independent compensated-sum trimmed_mean oracle over sorted totalOrder range [k .. n - k].
 	trim_k := int(math.floor(cfg_s.trim_fraction * f64(sum_oracle.len)))
-	mut m_oracle := stats.new_moments(.reject) or { panic(err.msg()) }
+	mut trim_sum := 0.0
+	mut trim_comp := 0.0
 	for i := trim_k; i < sum_oracle.len - trim_k; i++ {
-		m_oracle.add(sum_oracle[i]) or { panic(err.msg()) }
+		v := sum_oracle[i]
+		t := trim_sum + v
+		if math.abs(trim_sum) >= math.abs(v) {
+			trim_comp += (trim_sum - t) + v
+		} else {
+			trim_comp += (v - t) + trim_sum
+		}
+		trim_sum = t
 	}
-	oracle_trimmed := m_oracle.mean() or { panic(err.msg()) }
+	oracle_trimmed := (trim_sum + trim_comp) / f64(sum_oracle.len - 2 * trim_k)
 	assert math.f64_bits(s_rep.trimmed_mean) == math.f64_bits(oracle_trimmed)
 	// Bit-exact MAD verification against independent full-sorted deviations.
 	for i := 0; i < sum_oracle.len; i++ {

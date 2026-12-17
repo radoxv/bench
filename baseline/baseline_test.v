@@ -1041,3 +1041,1322 @@ fn test_file_io_empty_and_interior_nul_paths_rejected() {
 		errors.destroy_error(err)
 	}
 }
+
+fn test_decode_rejects_inconsistent_summary_and_protocol_metadata() {
+	mut rep, wall := make_test_report('meta.case', 100, 0, false, false) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep.destroy()
+	}
+	mut b := from_report(&rep, wall, .summary_only) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		b.destroy()
+	}
+	sz := b.encoded_size() or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut base_wire := []u8{len: sz, cap: sz}
+	defer {
+		unsafe { base_wire.free() }
+	}
+	_ = b.encode_into(mut base_wire) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+
+	// Summary starts at sz - wire_trailer_len - wire_summary_len for summary_only without alloc.
+	sum_off := sz - wire_trailer_len - wire_summary_len
+
+	// 1. outlier_policy == .none with total_outliers > 0 -> err_corrupt_baseline
+	mut bad_out := base_wire.clone()
+	bad_out[sum_off + 5] = u8(int(analysis.OutlierPolicy.none))
+	put_u32_le(mut bad_out, sum_off + 7 + 152, u32(1)) // low_mild_outliers = 1
+	put_u32_le(mut bad_out, sum_off + 7 + 152 + 16, u32(1)) // total_outliers = 1
+	recompute_crc(mut bad_out)
+	if mut r := decode(bad_out) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_out.free() }
+
+	// 2. count == 1 (!has_dispersion) with non-zero variance, std_dev, or std_err -> err_corrupt_baseline
+	disp_offsets := [24, 32, 40]!
+	mut bad_disp := []u8{len: sz, cap: sz}
+	defer {
+		unsafe { bad_disp.free() }
+	}
+	for doff in disp_offsets {
+		for k := 0; k < sz; k++ {
+			bad_disp[k] = base_wire[k]
+		}
+		put_u32_le(mut bad_disp, sum_off, u32(1)) // count = 1
+		bad_disp[sum_off + 6] = u8(0) // has_dispersion = false, cv_valid = false
+		put_f64_le(mut bad_disp, sum_off + 7 + doff, 4.0)
+		recompute_crc(mut bad_disp)
+		if mut r := decode(bad_disp) {
+			r.destroy()
+			assert false
+		} else {
+			assert err.code() == err_corrupt_baseline
+			errors.destroy_error(err)
+		}
+	}
+
+	// 3. !cv_valid with non-zero cv -> err_corrupt_baseline
+	mut bad_cv := base_wire.clone()
+	bad_cv[sum_off + 6] = summary_flag_has_dispersion // cv_valid = false
+	put_f64_le(mut bad_cv, sum_off + 7 + 144, 0.25) // cv = 0.25
+	recompute_crc(mut bad_cv)
+	if mut r := decode(bad_cv) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_cv.free() }
+
+	// 4. calibrated_iters == 0 -> err_corrupt_baseline
+	// Run counters (40B) + QualityObservation (16B) immediately precede ns_per_op_summary.
+	run_off := sum_off - 16 - 40
+	mut bad_cal := base_wire.clone()
+	put_u64_le(mut bad_cal, run_off + 8, u64(0))
+	recompute_crc(mut bad_cal)
+	if mut r := decode(bad_cal) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_cal.free() }
+
+	// 5. has_overhead flag cleared while overhead_policy == .measure_only -> err_corrupt_baseline
+	mut bad_oh := base_wire.clone()
+	put_u32_le(mut bad_oh, 10, get_u32_le(bad_oh, 10) & ~flag_has_overhead)
+	put_u64_le(mut bad_oh, run_off + 16, u64(0))
+	recompute_crc(mut bad_oh)
+	if mut r := decode(bad_oh) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_oh.free() }
+
+	// 6. !quality_has_score with non-finite NaN score payload -> err_corrupt_baseline
+	qual_off := sum_off - 16
+	mut bad_q := base_wire.clone()
+	put_u32_le(mut bad_q, 10, get_u32_le(bad_q, 10) & ~flag_quality_has_score)
+	put_f64_le(mut bad_q, qual_off + 8, math.nan())
+	recompute_crc(mut bad_q)
+	if mut r := decode(bad_q) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_q.free() }
+
+	// 7. !quality_has_score with finite non-zero score, and !quality_has_digest with non-zero digest -> err_corrupt_baseline
+	mut bad_q_fin := base_wire.clone()
+	put_u32_le(mut bad_q_fin, 10, get_u32_le(bad_q_fin, 10) & ~flag_quality_has_score)
+	put_f64_le(mut bad_q_fin, qual_off + 8, 1.25)
+	recompute_crc(mut bad_q_fin)
+	if mut r := decode(bad_q_fin) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_q_fin.free() }
+
+	mut bad_q_dig := base_wire.clone()
+	put_u32_le(mut bad_q_dig, 10, get_u32_le(bad_q_dig, 10) & ~flag_quality_has_digest)
+	put_u64_le(mut bad_q_dig, qual_off, u64(0x1234))
+	recompute_crc(mut bad_q_dig)
+	if mut r := decode(bad_q_dig) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_q_dig.free() }
+
+	// 8. Constant summary (min == max) with non-zero variance, cv, Tukey outliers, or mismatched iqr -> err_corrupt_baseline
+	mut bad_const_var := base_wire.clone()
+	put_f64_le(mut bad_const_var, sum_off + 7 + 24, 4.0) // variance = 4.0, std_dev = 0.0
+	recompute_crc(mut bad_const_var)
+	if mut r := decode(bad_const_var) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_const_var.free() }
+
+	mut bad_const_cv := base_wire.clone()
+	bad_const_cv[sum_off + 6] = summary_flag_has_dispersion | summary_flag_cv_valid
+	put_f64_le(mut bad_const_cv, sum_off + 7 + 144, 0.25) // cv = 0.25 on constant summary
+	recompute_crc(mut bad_const_cv)
+	if mut r := decode(bad_const_cv) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_const_cv.free() }
+
+	mut bad_const_out := base_wire.clone()
+	put_u32_le(mut bad_const_out, sum_off + 7 + 152, u32(1)) // low_mild = 1 on constant summary
+	put_u32_le(mut bad_const_out, sum_off + 7 + 152 + 16, u32(1)) // total_outliers = 1
+	recompute_crc(mut bad_const_out)
+	if mut r := decode(bad_const_out) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_const_out.free() }
+
+	// Non-constant summary (min < max): verify iqr != p75 - p25 and inconsistent zero dispersion checks independently.
+	mut bad_iqr := base_wire.clone()
+	put_f64_le(mut bad_iqr, sum_off + 7 + 8, 60.0) // max = 60.0 > min = 50.0 (non-constant)
+	put_f64_le(mut bad_iqr, sum_off + 7 + 120, 60.0) // p999 = 60.0
+	put_f64_le(mut bad_iqr, sum_off + 7 + 128, 100.0) // iqr = 100.0 while p75 == p25 == 50.0
+	recompute_crc(mut bad_iqr)
+	if mut r := decode(bad_iqr) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_iqr.free() }
+
+	mut bad_zdisp := base_wire.clone()
+	put_f64_le(mut bad_zdisp, sum_off + 7 + 8, 60.0) // max = 60.0 (non-constant)
+	put_f64_le(mut bad_zdisp, sum_off + 7 + 120, 60.0) // p999 = 60.0
+	put_f64_le(mut bad_zdisp, sum_off + 7 + 24, 4.0) // variance = 4.0 while std_dev == 0.0
+	recompute_crc(mut bad_zdisp)
+	if mut r := decode(bad_zdisp) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_zdisp.free() }
+
+	// Non-constant summary with all-zero variance/std_dev/std_err/cv -> err_corrupt_baseline (below spread lower bound)
+	mut bad_all_zero_disp := base_wire.clone()
+	put_f64_le(mut bad_all_zero_disp, sum_off + 7 + 8, 60.0) // max = 60.0 > min = 50.0
+	put_f64_le(mut bad_all_zero_disp, sum_off + 7 + 120, 60.0) // p999 = 60.0
+	recompute_crc(mut bad_all_zero_disp)
+	if mut r := decode(bad_all_zero_disp) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_all_zero_disp.free() }
+
+	// Non-constant summary with non-zero variance = 4.0, std_dev = 3.0 (!= sqrt(4)), std_err = 1.0 -> err_corrupt_baseline
+	mut bad_sd := base_wire.clone()
+	put_f64_le(mut bad_sd, sum_off + 7 + 8, 60.0)
+	put_f64_le(mut bad_sd, sum_off + 7 + 120, 60.0)
+	put_f64_le(mut bad_sd, sum_off + 7 + 24, 4.0)
+	put_f64_le(mut bad_sd, sum_off + 7 + 32, 3.0)
+	put_f64_le(mut bad_sd, sum_off + 7 + 40, 1.0)
+	recompute_crc(mut bad_sd)
+	if mut r := decode(bad_sd) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_sd.free() }
+
+	// 9. quality_policy == .require_pass with checked == false, passed == false -> err_corrupt_baseline
+	mut bad_qpol := base_wire.clone()
+	put_u32_le(mut bad_qpol, 10, get_u32_le(bad_qpol, 10) & ~(flag_quality_checked | flag_quality_passed))
+	recompute_crc(mut bad_qpol)
+	if mut r := decode(bad_qpol) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_qpol.free() }
+
+	// 10. warmup_policy == .fixed_iters with warmup_iters == 0 -> err_corrupt_baseline
+	mut bad_warm := base_wire.clone()
+	put_u64_le(mut bad_warm, run_off, u64(0))
+	recompute_crc(mut bad_warm)
+	if mut r := decode(bad_warm) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_warm.free() }
+
+	// 11. !has_overhead with overhead_ns != 0, and has_alloc_summary mismatch -> err_corrupt_baseline
+	// Protocol byte offsets: proto sits immediately before FunctionalUnit (40B + 1B len + 2B 'op') + run (40B) + quality (16B).
+	proto_off := run_off - (40 + 1 + 2) - 6
+	mut bad_oh_nz := base_wire.clone()
+	bad_oh_nz[proto_off + 2] = u8(int(bench.OverheadPolicy.disabled))
+	put_u32_le(mut bad_oh_nz, 10, get_u32_le(bad_oh_nz, 10) & ~flag_has_overhead)
+	put_u64_le(mut bad_oh_nz, run_off + 16, u64(42)) // non-zero overhead_ns with disabled overhead
+	recompute_crc(mut bad_oh_nz)
+	if mut r := decode(bad_oh_nz) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_oh_nz.free() }
+
+	mut bad_alloc_pol := base_wire.clone()
+	bad_alloc_pol[proto_off + 5] = u8(int(bench.AllocUsagePolicy.attach_tracker)) // policy says attached, flag says absent
+	recompute_crc(mut bad_alloc_pol)
+	if mut r := decode(bad_alloc_pol) {
+		r.destroy()
+		assert false
+	} else {
+		assert err.code() == err_corrupt_baseline
+		errors.destroy_error(err)
+	}
+	unsafe { bad_alloc_pol.free() }
+
+	mut rep_no_oh, _ := make_test_report('meta.noalloc', 100, 0, false, false) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep_no_oh.destroy()
+	}
+	mut b_no_oh := from_report(&rep_no_oh, wall, .summary_only) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		b_no_oh.destroy()
+	}
+	// Encode-side rejections (validate_for_encode leaves dst untouched)
+	mut dst_guard := []u8{len: sz, cap: sz, init: u8(0x5a)}
+	defer {
+		unsafe { dst_guard.free() }
+	}
+	bad_enc_cases := [
+		Baseline{
+			...b_no_oh
+			calibrated_iters_per_sample: 0
+		},
+		Baseline{
+			...b_no_oh
+			warmup_iters_executed: 0
+		},
+		Baseline{
+			...b_no_oh
+			has_overhead: false
+		},
+		Baseline{
+			...b_no_oh
+			protocol: bench.RunProtocol{
+				...b_no_oh.protocol
+				alloc_policy: .attach_tracker
+			}
+		},
+		Baseline{
+			...b_no_oh
+			quality: bench.QualityObservation{
+				checked: true
+				passed:  true
+				score:   1.5
+			}
+		},
+		Baseline{
+			...b_no_oh
+			quality: bench.QualityObservation{
+				checked:       true
+				passed:        true
+				output_digest: 0xdead
+			}
+		},
+		Baseline{
+			...b_no_oh
+			quality: bench.QualityObservation{
+				checked: false
+				passed:  false
+			}
+		},
+		Baseline{
+			...b_no_oh
+			ns_per_op_summary: analysis.DistributionSummary{
+				...b_no_oh.ns_per_op_summary
+				std_dev: 1.0
+			}
+		},
+		Baseline{
+			...b_no_oh
+			ns_per_op_summary: analysis.DistributionSummary{
+				...b_no_oh.ns_per_op_summary
+				iqr: 10.0
+			}
+		},
+	]!
+	for bad_enc in bad_enc_cases {
+		if _ := bad_enc.encode_into(mut dst_guard) {
+			assert false
+		} else {
+			assert err.code() == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+	for byte in dst_guard {
+		assert byte == u8(0x5a)
+	}
+}
+
+fn test_save_file_does_not_clobber_unrelated_dot_tmp() {
+	mut rep, wall := make_test_report('tmp.safe', 100, 0, false, false) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		rep.destroy()
+	}
+	mut b := from_report(&rep, wall, .summary_only) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		b.destroy()
+	}
+	path := '.build/test_baseline/keep_tmp_target.rbnch'
+	unrelated_tmp := '.build/test_baseline/keep_tmp_target.rbnch.tmp'
+	ensure_parent_dirs(path) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	// Pre-populate unrelated <path>.tmp with distinct sentinel bytes.
+	mut sentinel := [u8(`S`), `E`, `N`, `T`, `I`, `N`, `E`, `L`]
+	defer {
+		unsafe { sentinel.free() }
+	}
+	mut c_unrel := alloc_c_path(unrelated_tmp) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		unsafe { c_unrel.free() }
+	}
+	mut c_seed := alloc_c_path('.build/test_baseline/keep_tmp_seed') or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	defer {
+		unsafe { c_seed.free() }
+	}
+	_ = unsafe { C.bench_baseline_remove_file(&char(&c_unrel[0])) }
+	_ = unsafe { C.bench_baseline_remove_file(&char(&c_seed[0])) }
+	rc_w := unsafe {
+		C.bench_baseline_write_atomic(&char(&c_unrel[0]), &char(&c_seed[0]), &sentinel[0],
+			u64(sentinel.len))
+	}
+	assert rc_w == bench_io_ok
+
+	// save_file(path, &b) must succeed WITHOUT modifying or deleting unrelated_tmp!
+	save_file(path, &b) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	mut verify_buf := []u8{len: 64, cap: 64}
+	defer {
+		unsafe { verify_buf.free() }
+	}
+	mut out_len := u64(0)
+	rc_r := unsafe {
+		C.bench_baseline_read_file(&char(&c_unrel[0]), &verify_buf[0], u64(64), &out_len)
+	}
+	assert rc_r == bench_io_ok
+	assert out_len == u64(sentinel.len)
+	for i := 0; i < sentinel.len; i++ {
+		assert verify_buf[i] == sentinel[i]
+	}
+	mut loaded := load_file(path) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	loaded.destroy()
+	_ = unsafe { C.bench_baseline_remove_file(&char(path.str)) }
+	_ = unsafe { C.bench_baseline_remove_file(&char(&c_unrel[0])) }
+
+	// Verify actual generated staging-file collision retries on BENCH_IO_EXISTS without clobbering.
+	pid := C.bench_baseline_pid()
+	cur_seq := C.bench_baseline_next_seq()
+	dir_len := parent_prefix_len(path)
+	mut collide_path := []u8{len: dir_len + 64, cap: dir_len + 64}
+	defer {
+		unsafe { collide_path.free() }
+	}
+	write_c_tmp_path(path, dir_len, pid, cur_seq + 1, 0, mut collide_path)
+	_ = unsafe { C.bench_baseline_remove_file(&char(&collide_path[0])) }
+	_ = unsafe { C.bench_baseline_remove_file(&char(&c_seed[0])) }
+	rc_col := unsafe {
+		C.bench_baseline_write_atomic(&char(&collide_path[0]), &char(&c_seed[0]), &sentinel[0],
+			u64(sentinel.len))
+	}
+	assert rc_col == bench_io_ok
+
+	save_file(path, &b) or {
+		errors.destroy_error(err)
+		assert false
+		return
+	}
+	// Verify retry actually consumed at least 2 sequence numbers (attempt 0 collided, attempt 1 succeeded).
+	after_seq := C.bench_baseline_next_seq()
+	assert after_seq >= cur_seq + 3
+	mut col_len := u64(0)
+	rc_col_r := unsafe {
+		C.bench_baseline_read_file(&char(&collide_path[0]), &verify_buf[0], u64(64), &col_len)
+	}
+	assert rc_col_r == bench_io_ok && col_len == u64(sentinel.len)
+	for i := 0; i < sentinel.len; i++ {
+		assert verify_buf[i] == sentinel[i]
+	}
+	_ = unsafe { C.bench_baseline_remove_file(&char(path.str)) }
+	_ = unsafe { C.bench_baseline_remove_file(&char(&collide_path[0])) }
+
+	// Reserved staging prefix target rejected case-insensitively (prevents Windows/macOS staging aliasing).
+	if _ := save_file('.build/test_baseline/.rbnch-tmp.1.1.0', &b) {
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+	if _ := save_file('.build/test_baseline/.RBNCH-TMP.1.1.0', &b) {
+		assert false
+	} else {
+		assert err.code() == err_invalid_config
+		errors.destroy_error(err)
+	}
+
+	// Verify wire summary checks:
+	// (a) [3u, 4u] subnormal underflow passes summary_wire_error,
+	// (b) forged [1e-310, 2e-310, 3e-310] with all-zero dispersion is rejected,
+	// (c) v0.4.0 Welford tight pair [1e6, 1e6 + 1] remains wire-compatible.
+	u_sub := math.ldexp(1.0, -1074)
+	sub_pair := [3.0 * u_sub, 4.0 * u_sub]
+	defer {
+		unsafe { sub_pair.free() }
+	}
+	sub_sum := analysis.summarize(sub_pair, analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}) or { panic(err) }
+	assert summary_wire_error(sub_sum) == ''
+
+	// Legacy v0.4.0 Welford on [1e-310, 2e-310, 3e-310] underflows variance/std_dev/std_err to 0.0
+	// (indistinguishable on wire from legacy output) and is accepted; forged non-zero tiny std_dev,
+	// impossible variance/std_dev above Popoviciu, and forged zero dispersion above subnormal range fail closed.
+	legacy_tiny_zero := analysis.DistributionSummary{
+		count:           3
+		min:             1e-310
+		max:             3e-310
+		mean:            2e-310
+		has_dispersion:  true
+		trimmed_mean:    2e-310
+		p05:             1.1e-310
+		p25:             1.5e-310
+		p50:             2e-310
+		p75:             2.5e-310
+		p90:             2.8e-310
+		p95:             2.9e-310
+		p99:             2.98e-310
+		p999:            2.998e-310
+		iqr:             2.5e-310 - 1.5e-310
+		mad:             1e-310
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(legacy_tiny_zero) == ''
+	forged_tiny_below := analysis.DistributionSummary{
+		...legacy_tiny_zero
+		std_dev:  1e-311
+		std_err:  1e-311 / math.sqrt(3.0)
+		cv:       1e-311 / 2e-310
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_tiny_below) != ''
+	forged_tiny_huge := analysis.DistributionSummary{
+		...legacy_tiny_zero
+		std_dev:  1e-165
+		std_err:  1e-165 / math.sqrt(3.0)
+		cv:       1e-165 / 2e-310
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_tiny_huge) != ''
+	forged_tiny_u := analysis.DistributionSummary{
+		...legacy_tiny_zero
+		variance: math.ldexp(1.0, -1074)
+		std_dev:  math.ldexp(1.0, -537)
+		std_err:  math.ldexp(1.0, -537) / math.sqrt(3.0)
+		cv:       math.ldexp(1.0, -537) / 2e-310
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_tiny_u) != ''
+	z537 := math.ldexp(1.0, -537)
+	forged_zero_above_sub := analysis.DistributionSummary{
+		count:           3
+		min:             2.0 * z537
+		max:             6.0 * z537
+		mean:            4.0 * z537
+		has_dispersion:  true
+		trimmed_mean:    4.0 * z537
+		p05:             2.2 * z537
+		p25:             3.0 * z537
+		p50:             4.0 * z537
+		p75:             5.0 * z537
+		p90:             5.6 * z537
+		p95:             5.8 * z537
+		p99:             5.96 * z537
+		p999:            5.996 * z537
+		iqr:             (5.0 * z537) - (3.0 * z537)
+		mad:             2.0 * z537
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(forged_zero_above_sub) != ''
+
+	welford_sd := math.sqrt(0.5) * (1.0 - 1e-9)
+	welford_v040 := analysis.DistributionSummary{
+		count:           2
+		min:             1e6
+		max:             1e6 + 1.0
+		mean:            1e6 + 0.5
+		has_dispersion:  true
+		variance:        welford_sd * welford_sd
+		std_dev:         welford_sd
+		std_err:         welford_sd / math.sqrt(2.0)
+		trimmed_mean:    1e6 + 0.5
+		p05:             1e6 + 0.05
+		p25:             1e6 + 0.25
+		p50:             1e6 + 0.5
+		p75:             1e6 + 0.75
+		p90:             1e6 + 0.9
+		p95:             1e6 + 0.95
+		p99:             1e6 + 0.99
+		p999:            1e6 + 0.999
+		iqr:             (1e6 + 0.75) - (1e6 + 0.25)
+		mad:             0.5
+		cv:              welford_sd / (1e6 + 0.5)
+		cv_valid:        true
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(welford_v040) == ''
+
+	// Adv-R6 MED #2: v0.4.0 Welford tight pair [2^52, 2^52 + 47] (var = 1081, sd = 32.87856) remains compatible.
+	p52 := math.ldexp(1.0, 52)
+	w52_sd := math.sqrt(1081.0)
+	welford_2_52 := analysis.DistributionSummary{
+		count:           2
+		min:             p52
+		max:             p52 + 47.0
+		mean:            p52 + 24.0
+		has_dispersion:  true
+		variance:        1081.0
+		std_dev:         w52_sd
+		std_err:         w52_sd / math.sqrt(2.0)
+		trimmed_mean:    p52 + 24.0
+		p05:             p52 + 2.35
+		p25:             p52 + 11.75
+		p50:             p52 + 23.5
+		p75:             p52 + 35.25
+		p90:             p52 + 42.3
+		p95:             p52 + 44.65
+		p99:             p52 + 46.53
+		p999:            p52 + 46.953
+		iqr:             (p52 + 35.25) - (p52 + 11.75)
+		mad:             23.5
+		cv:              w52_sd / (p52 + 24.0)
+		cv_valid:        true
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(welford_2_52) == ''
+
+	// Adv-R6 MED #3: forged variance = 1e-26 and std_err = 1e-13 on [1e-310, 2e-310, 3e-310] rejected by relative tolerance.
+	tiny_triple := [1e-310, 2e-310, 3e-310]
+	defer {
+		unsafe { tiny_triple.free() }
+	}
+	tiny_ok := analysis.summarize(tiny_triple, analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}) or { panic(err) }
+	assert summary_wire_error(tiny_ok) == ''
+	forged_tiny_var := analysis.DistributionSummary{
+		...tiny_ok
+		variance: 1e-26
+		std_err:  1e-13
+	}
+	assert summary_wire_error(forged_tiny_var) != ''
+	forged_tiny_se := analysis.DistributionSummary{
+		...tiny_ok
+		std_err: 1e-13
+	}
+	assert summary_wire_error(forged_tiny_se) != ''
+
+	// Rev-R7 MED-1 & Adv-R7 MED #1: subnormal variance summaries ([1e-158..3e-158], [0, 3e-162]) pass,
+	// while forged zero variance on [2^-536, 2*2^-536, 3*2^-536] (true variance 4u) is rejected.
+	sub_v1 := [1e-158, 2e-158, 3e-158]
+	sub_v2 := [0.0, 3e-162]
+	x536 := math.ldexp(1.0, -536)
+	sub_v3 := [x536, 2.0 * x536, 3.0 * x536]
+	defer {
+		unsafe {
+			sub_v1.free()
+			sub_v2.free()
+			sub_v3.free()
+		}
+	}
+	sv1 := analysis.summarize(sub_v1, analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}) or { panic(err) }
+	sv2 := analysis.summarize(sub_v2, analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}) or { panic(err) }
+	sv3 := analysis.summarize(sub_v3, analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}) or { panic(err) }
+	assert summary_wire_error(sv1) == ''
+	assert summary_wire_error(sv2) == ''
+	assert summary_wire_error(sv3) == ''
+	forged_zero_v3 := analysis.DistributionSummary{
+		...sv3
+		variance: 0.0
+	}
+	assert summary_wire_error(forged_zero_v3) != ''
+
+	// Adv-R7 MED #2: tight-range [2^52, 2^52 + 47] rejects forged inflated SD = 1e9 via Popoviciu upper bound.
+	forged_huge_sd := analysis.DistributionSummary{
+		...welford_2_52
+		variance: 1e18
+		std_dev:  1e9
+		std_err:  1e9 / math.sqrt(2.0)
+		cv:       1e9 / (p52 + 24.0)
+	}
+	assert summary_wire_error(forged_huge_sd) != ''
+
+	// Adv-R8 MED #2 & Adv-R9 MED: [2^52, 2^52 + 47] rejects forged zero or SD=1 dispersion,
+	// and [2^52, 2^52 + 4] rejects forged all-zero dispersion.
+	forged_zero_52 := analysis.DistributionSummary{
+		...welford_2_52
+		variance: 0.0
+		std_dev:  0.0
+		std_err:  0.0
+		cv:       0.0
+		cv_valid: false
+	}
+	assert summary_wire_error(forged_zero_52) != ''
+	forged_sd1_52 := analysis.DistributionSummary{
+		...welford_2_52
+		variance: 1.0
+		std_dev:  1.0
+		std_err:  1.0 / math.sqrt(2.0)
+		cv:       1.0 / (p52 + 24.0)
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_sd1_52) != ''
+	forged_zero_4 := analysis.DistributionSummary{
+		...welford_2_52
+		max:          p52 + 4.0
+		mean:         p52 + 2.0
+		trimmed_mean: p52 + 2.0
+		variance:     0.0
+		std_dev:      0.0
+		std_err:      0.0
+		p05:          p52
+		p25:          p52 + 1.0
+		p50:          p52 + 2.0
+		p75:          p52 + 3.0
+		p90:          p52 + 4.0
+		p95:          p52 + 4.0
+		p99:          p52 + 4.0
+		p999:         p52 + 4.0
+		iqr:          (p52 + 3.0) - (p52 + 1.0)
+		mad:          2.0
+		cv:           0.0
+		cv_valid:     false
+	}
+	assert summary_wire_error(forged_zero_4) != ''
+	// Adv-Final MED: [2^52, 2^52 + 4] n == 2 also rejects forged SD = 1.0 (exact/Welford variance == 8).
+	forged_sd1_4 := analysis.DistributionSummary{
+		...forged_zero_4
+		variance: 1.0
+		std_dev:  1.0
+		std_err:  1.0 / math.sqrt(2.0)
+		cv:       1.0 / (p52 + 2.0)
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_sd1_4) != ''
+	// Adv-Signoff MED: [2^52, 2^52 + 4] n == 2 also rejects forged inflated SD = 5.0 (closed-form ceiling ~3.19).
+	forged_sd5_4 := analysis.DistributionSummary{
+		...forged_zero_4
+		variance: 25.0
+		std_dev:  5.0
+		std_err:  5.0 / math.sqrt(2.0)
+		cv:       5.0 / (p52 + 2.0)
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_sd5_4) != ''
+
+	// Adv-R10 MED: power-of-two binade boundary [2^53 - 4, 2^53] uses downward ULP (1.0) -> forged zero rejected.
+	p53 := math.ldexp(1.0, 53)
+	forged_binade := analysis.DistributionSummary{
+		...forged_zero_4
+		min:          p53 - 4.0
+		max:          p53
+		mean:         p53 - 2.0
+		trimmed_mean: p53 - 2.0
+		p05:          p53 - 4.0
+		p25:          p53 - 3.0
+		p50:          p53 - 2.0
+		p75:          p53 - 1.0
+		p90:          p53
+		p95:          p53
+		p99:          p53
+		p999:         p53
+		iqr:          (p53 - 1.0) - (p53 - 3.0)
+	}
+	assert summary_wire_error(forged_binade) != ''
+
+	// Adv-R11 MED: binade-straddling [2^53 - 2, 2^53 + 2] (raw_range = 4 == 2 * max_ulp) rejects forged zero.
+	forged_straddle := analysis.DistributionSummary{
+		...forged_zero_4
+		min:          p53 - 2.0
+		max:          p53 + 2.0
+		mean:         p53
+		trimmed_mean: p53
+		p05:          p53 - 2.0
+		p25:          p53 - 1.0
+		p50:          p53
+		p75:          p53 + 1.0
+		p90:          p53 + 2.0
+		p95:          p53 + 2.0
+		p99:          p53 + 2.0
+		p999:         p53 + 2.0
+		iqr:          (p53 + 1.0) - (p53 - 1.0)
+	}
+	assert summary_wire_error(forged_straddle) != ''
+
+	// Rev-R11 LOW-1: power-of-two s.max == 2^53 legacy Welford [2^53-4, 2^53-3, 2^53-1, 2^53] passes.
+	w53_sd := math.sqrt(4.0 / 3.0)
+	welford_p53 := analysis.DistributionSummary{
+		count:           4
+		min:             p53 - 4.0
+		max:             p53
+		mean:            p53 - 2.0
+		has_dispersion:  true
+		variance:        4.0 / 3.0
+		std_dev:         w53_sd
+		std_err:         w53_sd / 2.0
+		trimmed_mean:    p53 - 2.0
+		p05:             p53 - 4.0
+		p25:             p53 - 3.0
+		p50:             p53 - 2.0
+		p75:             p53 - 1.0
+		p90:             p53
+		p95:             p53
+		p99:             p53
+		p999:            p53
+		iqr:             (p53 - 1.0) - (p53 - 3.0)
+		mad:             1.5
+		cv:              w53_sd / (p53 - 2.0)
+		cv_valid:        true
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(welford_p53) == ''
+
+	// Rev-R10 LOW-1: 4-sample legacy v0.4.0 Welford [2^52+1, +2, +4, +5] (var = 4/3) passes.
+	w4_sd := math.sqrt(4.0 / 3.0)
+	welford_4 := analysis.DistributionSummary{
+		count:           4
+		min:             p52 + 1.0
+		max:             p52 + 5.0
+		mean:            p52 + 3.0
+		has_dispersion:  true
+		variance:        4.0 / 3.0
+		std_dev:         w4_sd
+		std_err:         w4_sd / 2.0
+		trimmed_mean:    p52 + 3.0
+		p05:             p52 + 1.15
+		p25:             p52 + 1.75
+		p50:             p52 + 3.0
+		p75:             p52 + 4.25
+		p90:             p52 + 4.7
+		p95:             p52 + 4.85
+		p99:             p52 + 4.97
+		p999:            p52 + 4.997
+		iqr:             (p52 + 4.25) - (p52 + 1.75)
+		mad:             1.5
+		cv:              w4_sd / (p52 + 3.0)
+		cv_valid:        true
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(welford_4) == ''
+
+	// Rev-R12 MED: 6-sample legacy v0.4.0 Welford [2^52+1, +14, +13, +16, +15, +28] (var = 60.6) passes.
+	w6_sd := math.sqrt(60.6)
+	welford_6 := analysis.DistributionSummary{
+		count:           6
+		min:             p52 + 1.0
+		max:             p52 + 28.0
+		mean:            p52 + 16.0
+		has_dispersion:  true
+		variance:        60.6
+		std_dev:         w6_sd
+		std_err:         w6_sd / math.sqrt(6.0)
+		trimmed_mean:    p52 + 14.5
+		p05:             p52 + 4.0
+		p25:             p52 + 13.25
+		p50:             p52 + 14.5
+		p75:             p52 + 15.75
+		p90:             p52 + 22.0
+		p95:             p52 + 25.0
+		p99:             p52 + 27.4
+		p999:            p52 + 27.94
+		iqr:             (p52 + 15.75) - (p52 + 13.25)
+		mad:             1.5
+		cv:              w6_sd / (p52 + 16.0)
+		cv_valid:        true
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(welford_6) == ''
+
+	// Rev-Final MED: 123-sample 4096-ULP worst-case legacy v0.4.0 Welford (m2 = 8189288) passes.
+	w123_var := 8189288.0 / 122.0
+	w123_sd := math.sqrt(w123_var)
+	welford_123 := analysis.DistributionSummary{
+		count:           123
+		min:             p52
+		max:             p52 + 4096.0
+		mean:            p52 + 2048.0
+		has_dispersion:  true
+		variance:        w123_var
+		std_dev:         w123_sd
+		std_err:         w123_sd / math.sqrt(123.0)
+		trimmed_mean:    p52 + 2048.0
+		p05:             p52 + 1975.0
+		p25:             p52 + 2010.0
+		p50:             p52 + 2048.0
+		p75:             p52 + 2075.0
+		p90:             p52 + 2082.0
+		p95:             p52 + 2084.0
+		p99:             p52 + 2086.0
+		p999:            p52 + 4096.0
+		iqr:             (p52 + 2075.0) - (p52 + 2010.0)
+		mad:             30.0
+		cv:              w123_sd / (p52 + 2048.0)
+		cv_valid:        true
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(welford_123) == ''
+
+	// Stagnated legacy v0.4.0 Welford (64x 2^52 + 192x (2^52 + 32), SD = 27.7671) stays compatible under raw_range cap.
+	w256_var := (192.0 * 32.0 * 32.0) / 255.0
+	w256_sd := math.sqrt(w256_var)
+	welford_stagnated := analysis.DistributionSummary{
+		count:           256
+		min:             p52
+		max:             p52 + 32.0
+		mean:            p52
+		has_dispersion:  true
+		variance:        w256_var
+		std_dev:         w256_sd
+		std_err:         w256_sd / 16.0
+		trimmed_mean:    p52
+		p05:             p52
+		p25:             p52 + 24.0
+		p50:             p52 + 32.0
+		p75:             p52 + 32.0
+		p90:             p52 + 32.0
+		p95:             p52 + 32.0
+		p99:             p52 + 32.0
+		p999:            p52 + 32.0
+		iqr:             (p52 + 32.0) - (p52 + 24.0)
+		mad:             0.0
+		cv:              w256_sd / p52
+		cv_valid:        true
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(welford_stagnated) == ''
+
+	// Adv-Signoff3 MED & Rev-Signoff3 LOW-1: count == 3 on [2^52, 2^52 + 32] rejects forged SD = 36 (> raw_range).
+	forged_sd36_3 := analysis.DistributionSummary{
+		count:           3
+		min:             p52
+		max:             p52 + 32.0
+		mean:            p52 + 16.0
+		has_dispersion:  true
+		variance:        1296.0
+		std_dev:         36.0
+		std_err:         36.0 / math.sqrt(3.0)
+		trimmed_mean:    p52 + 16.0
+		p05:             p52 + 1.6
+		p25:             p52 + 8.0
+		p50:             p52 + 16.0
+		p75:             p52 + 24.0
+		p90:             p52 + 28.8
+		p95:             p52 + 30.4
+		p99:             p52 + 31.68
+		p999:            p52 + 31.968
+		iqr:             (p52 + 24.0) - (p52 + 8.0)
+		mad:             16.0
+		cv:              36.0 / (p52 + 16.0)
+		cv_valid:        true
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(forged_sd36_3) != ''
+	// Adv-Signoff4 MED: count == 3 on [2^52, 2^52 + 32] also rejects forged SD = 28 (ceiling ~19.53).
+	forged_sd28_3 := analysis.DistributionSummary{
+		...forged_sd36_3
+		variance: 784.0
+		std_dev:  28.0
+		std_err:  28.0 / math.sqrt(3.0)
+		cv:       28.0 / (p52 + 16.0)
+	}
+	assert summary_wire_error(forged_sd28_3) != ''
+
+	// Adv-Signoff5 MED: legacy Welford [0, 0, 1.5 * 2^-537] (subnormal variance rounds up to 2^-1074, SD = 2^-537) passes.
+	sub_hi := 1.5 * math.ldexp(1.0, -537)
+	sub_sd := math.ldexp(1.0, -537)
+	welford_sub_up := analysis.DistributionSummary{
+		count:           3
+		min:             0.0
+		max:             sub_hi
+		mean:            sub_hi / 3.0
+		has_dispersion:  true
+		variance:        math.ldexp(1.0, -1074)
+		std_dev:         sub_sd
+		std_err:         sub_sd / math.sqrt(3.0)
+		trimmed_mean:    sub_hi / 3.0
+		p05:             0.0
+		p25:             0.0
+		p50:             0.0
+		p75:             0.5 * sub_hi
+		p90:             0.8 * sub_hi
+		p95:             0.9 * sub_hi
+		p99:             0.98 * sub_hi
+		p999:            0.998 * sub_hi
+		iqr:             0.5 * sub_hi
+		mad:             0.0
+		cv:              sub_sd / (sub_hi / 3.0)
+		cv_valid:        true
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(welford_sub_up) == ''
+
+	// Rev-Signoff6 & Adv-Signoff6: symmetric subnormal Welford acceptance & forged rejection.
+	u1074 := math.ldexp(1.0, -1074)
+	// Legacy Welford [0, 1.625*z] (variance = 1u, SD = z) and [0, z, 2.125*z] (variance = 1u, SD = z) pass.
+	welford_pair_dn := analysis.DistributionSummary{
+		count:           2
+		min:             0.0
+		max:             1.625 * sub_sd
+		mean:            0.8125 * sub_sd
+		has_dispersion:  true
+		variance:        u1074
+		std_dev:         sub_sd
+		std_err:         sub_sd / math.sqrt(2.0)
+		trimmed_mean:    0.8125 * sub_sd
+		p05:             0.05 * 1.625 * sub_sd
+		p25:             0.25 * 1.625 * sub_sd
+		p50:             0.5 * 1.625 * sub_sd
+		p75:             0.75 * 1.625 * sub_sd
+		p90:             0.9 * 1.625 * sub_sd
+		p95:             0.95 * 1.625 * sub_sd
+		p99:             0.99 * 1.625 * sub_sd
+		p999:            0.999 * 1.625 * sub_sd
+		iqr:             (0.75 * 1.625 * sub_sd) - (0.25 * 1.625 * sub_sd)
+		mad:             0.8125 * sub_sd
+		cv:              sub_sd / (0.8125 * sub_sd)
+		cv_valid:        true
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(welford_pair_dn) == ''
+	welford_tri_dn := analysis.DistributionSummary{
+		...welford_sub_up
+		max:          2.125 * sub_sd
+		mean:         (sub_sd + 2.125 * sub_sd) / 3.0
+		trimmed_mean: (sub_sd + 2.125 * sub_sd) / 3.0
+		p25:          0.5 * sub_sd
+		p50:          sub_sd
+		p75:          0.5 * (sub_sd + 2.125 * sub_sd)
+		p90:          0.8 * (2.125 * sub_sd - sub_sd) + sub_sd
+		p95:          0.9 * (2.125 * sub_sd - sub_sd) + sub_sd
+		p99:          0.98 * (2.125 * sub_sd - sub_sd) + sub_sd
+		p999:         0.998 * (2.125 * sub_sd - sub_sd) + sub_sd
+		iqr:          (0.5 * (sub_sd + 2.125 * sub_sd)) - (0.5 * sub_sd)
+		mad:          sub_sd
+		cv:           sub_sd / ((sub_sd + 2.125 * sub_sd) / 3.0)
+	}
+	assert summary_wire_error(welford_tri_dn) == ''
+	// Legacy Welford [0, 0, 1.2*z] (underflows to variance = 0, SD = 0) and [0, 1.75*z, 0] (rounds up to 2u) pass.
+	welford_sub_zero := analysis.DistributionSummary{
+		...welford_sub_up
+		max:          1.2 * sub_sd
+		mean:         0.4 * sub_sd
+		trimmed_mean: 0.4 * sub_sd
+		variance:     0.0
+		std_dev:      0.0
+		std_err:      0.0
+		p75:          0.6 * sub_sd
+		p90:          0.96 * sub_sd
+		p95:          1.08 * sub_sd
+		p99:          1.176 * sub_sd
+		p999:         1.1976 * sub_sd
+		iqr:          0.6 * sub_sd
+		cv:           0.0
+		cv_valid:     true
+	}
+	assert summary_wire_error(welford_sub_zero) == ''
+	sd_2u := math.sqrt(2.0 * u1074)
+	welford_alt_2u := analysis.DistributionSummary{
+		...welford_sub_up
+		max:          1.75 * sub_sd
+		mean:         (1.75 * sub_sd) / 3.0
+		trimmed_mean: (1.75 * sub_sd) / 3.0
+		variance:     2.0 * u1074
+		std_dev:      sd_2u
+		std_err:      sd_2u / math.sqrt(3.0)
+		p75:          0.5 * 1.75 * sub_sd
+		p90:          0.8 * 1.75 * sub_sd
+		p95:          0.9 * 1.75 * sub_sd
+		p99:          0.98 * 1.75 * sub_sd
+		p999:         0.998 * 1.75 * sub_sd
+		iqr:          0.5 * 1.75 * sub_sd
+		cv:           sd_2u / ((1.75 * sub_sd) / 3.0)
+	}
+	assert summary_wire_error(welford_alt_2u) == ''
+	// Forged [0, z] with impossible variance = 2u, SD = sqrt(2u) fails closed.
+	forged_pair_2u := analysis.DistributionSummary{
+		...welford_pair_dn
+		max:          sub_sd
+		mean:         0.5 * sub_sd
+		trimmed_mean: 0.5 * sub_sd
+		variance:     2.0 * u1074
+		std_dev:      sd_2u
+		std_err:      sd_2u / math.sqrt(2.0)
+		p05:          0.05 * sub_sd
+		p25:          0.25 * sub_sd
+		p50:          0.5 * sub_sd
+		p75:          0.75 * sub_sd
+		p90:          0.9 * sub_sd
+		p95:          0.95 * sub_sd
+		p99:          0.99 * sub_sd
+		p999:         0.999 * sub_sd
+		iqr:          (0.75 * sub_sd) - (0.25 * sub_sd)
+		mad:          0.5 * sub_sd
+		cv:           sd_2u / (0.5 * sub_sd)
+	}
+	assert summary_wire_error(forged_pair_2u) != ''
+	// Adv-Signoff7 MED #4: forged [0, 0, 0.75*z] with variance = u, SD = z (every Welford permutation
+	// gives 0 variance and exact variance is 0.1875*u) and forged variance = 0 with SD = sqrt(2u) fail closed.
+	forged_075z := analysis.DistributionSummary{
+		...welford_sub_up
+		max:          0.75 * sub_sd
+		mean:         0.25 * sub_sd
+		trimmed_mean: 0.25 * sub_sd
+		variance:     u1074
+		std_dev:      sub_sd
+		std_err:      sub_sd / math.sqrt(3.0)
+		p75:          0.375 * sub_sd
+		p90:          0.6 * sub_sd
+		p95:          0.675 * sub_sd
+		p99:          0.735 * sub_sd
+		p999:         0.7485 * sub_sd
+		iqr:          0.375 * sub_sd
+		cv:           4.0
+		cv_valid:     true
+	}
+	assert summary_wire_error(forged_075z) == 'variance exceeds Popoviciu upper bound'
+	forged_zero_var_2u := analysis.DistributionSummary{
+		...forged_pair_2u
+		variance: 0.0
+	}
+	assert summary_wire_error(forged_zero_var_2u) == 'std_dev does not match sqrt(variance)'
+
+	// Rev-Signoff8 MED & Adv-Signoff8 MED #3: legacy Welford stagnated-mean pair [2^-485, 2^-485 + 2^-537]
+	// (ULP = 2^-537, variance = 2^-1074, SD = 2^-537) passes.
+	a485 := math.ldexp(1.0, -485)
+	b485 := a485 + sub_sd
+	welford_485 := analysis.DistributionSummary{
+		count:           2
+		min:             a485
+		max:             b485
+		mean:            a485
+		has_dispersion:  true
+		variance:        u1074
+		std_dev:         sub_sd
+		std_err:         sub_sd / math.sqrt(2.0)
+		trimmed_mean:    a485
+		p05:             a485
+		p25:             a485
+		p50:             a485
+		p75:             b485
+		p90:             b485
+		p95:             b485
+		p99:             b485
+		p999:            b485
+		iqr:             b485 - a485
+		mad:             0.0
+		cv:              sub_sd / a485
+		cv_valid:        true
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		valid:           true
+	}
+	assert summary_wire_error(welford_485) == ''
+
+	// Adv-Signoff8 MED #4: summarize([0, 1.25 * 2^-537]) produces variance = 1u; mutating only variance to 0 fails closed.
+	s125_data := [0.0, 1.25 * sub_sd]
+	defer {
+		unsafe { s125_data.free() }
+	}
+	s125 := analysis.summarize(s125_data, analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}) or { panic(err) }
+	assert s125.variance == u1074
+	assert summary_wire_error(s125) == ''
+	forged_s125_zero := analysis.DistributionSummary{
+		...s125
+		variance: 0.0
+	}
+	assert summary_wire_error(forged_s125_zero) == 'std_dev does not match sqrt(variance)'
+
+	// Rev-R8 LOW-1: [0, 2^-537] (zero-variance underflow) and worst-case Welford [2^52, 2^52 + 1] (sd = 1.0) pass.
+	sub_537 := [0.0, math.ldexp(1.0, -537)]
+	defer {
+		unsafe { sub_537.free() }
+	}
+	sv537 := analysis.summarize(sub_537, analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}) or { panic(err) }
+	assert summary_wire_error(sv537) == ''
+	welford_ulp := analysis.DistributionSummary{
+		...welford_2_52
+		max:          p52 + 1.0
+		mean:         p52
+		trimmed_mean: p52
+		variance:     1.0
+		std_dev:      1.0
+		std_err:      1.0 / math.sqrt(2.0)
+		p05:          p52
+		p25:          p52
+		p50:          p52
+		p75:          p52 + 1.0
+		p90:          p52 + 1.0
+		p95:          p52 + 1.0
+		p99:          p52 + 1.0
+		p999:         p52 + 1.0
+		iqr:          (p52 + 1.0) - p52
+		mad:          0.0
+		cv:           1.0 / p52
+		cv_valid:     true
+	}
+	assert summary_wire_error(welford_ulp) == ''
+
+	// Verify 250-byte target basename fits within POSIX NAME_MAX = 255 using short same-dir staging file.
+	$if !windows {
+		long_dir := '.build/test_baseline/'
+		long_name := 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.rbnch'
+		assert long_name.len == 250
+		long_path := '${long_dir}${long_name}'
+		defer {
+			unsafe { long_path.free() }
+		}
+		save_file(long_path, &b) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		mut loaded_long := load_file(long_path) or {
+			errors.destroy_error(err)
+			assert false
+			return
+		}
+		assert loaded_long.is_valid()
+		loaded_long.destroy()
+		_ = unsafe { C.bench_baseline_remove_file(&char(long_path.str)) }
+	}
+}
