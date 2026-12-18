@@ -183,17 +183,24 @@ pub fn confidence_interval(samples []f64, level f64, estimator EstimatorKind, me
 		scale_exp := choose_scale_exp(max_abs)
 		mean_tb := two_band_sum_samples(samples)
 		mean_val := two_band_mean_to_f64_clamped(mean_tb, min_v, max_v)!
+		if min_v == max_v {
+			return ConfidenceInterval{
+				estimate:         mean_val
+				lower:            mean_val
+				upper:            mean_val
+				confidence_level: level
+				method:           .student_t
+				valid:            true
+			}
+		}
 		mean_hi, mean_lo := exact_mean_hi_lo_scaled(samples, scale_exp)
 		std_dev_s, _, _ := accurate_sample_std_and_var(samples, mean_hi, mean_lo, scale_exp)!
 		se_s := std_dev_s / math.sqrt(f64(samples.len))
-		t_crit := student_t_critical(1.0 - 0.5 * alpha, f64(samples.len - 1))!
+		t_crit := -student_t_critical(0.5 * alpha, f64(samples.len - 1))!
 		margin_s := t_crit * se_s
-		lo_v, lo_e, lo_ok := two_band_mean_add_scaled(mean_tb, -margin_s, scale_exp)
-		hi_v, hi_e, hi_ok := two_band_mean_add_scaled(mean_tb, margin_s, scale_exp)
-		lower := if lo_e != 0 { math.ldexp(lo_v, -lo_e) } else { lo_v }
-		upper := if hi_e != 0 { math.ldexp(hi_v, -hi_e) } else { hi_v }
-		if !math.is_finite(margin_s) || !lo_ok || !hi_ok || !math.is_finite(lower)
-			|| !math.is_finite(upper) {
+		lower, lo_ok := two_band_mean_add_scaled_f64(mean_tb, -margin_s, scale_exp)
+		upper, hi_ok := two_band_mean_add_scaled_f64(mean_tb, margin_s, scale_exp)
+		if !math.is_finite(margin_s) || !lo_ok || !hi_ok {
 			return errors.new_literal(err_overflow, .invalid_input, 'confidence interval overflow')
 		}
 		return ConfidenceInterval{
@@ -208,10 +215,12 @@ pub fn confidence_interval(samples []f64, level f64, estimator EstimatorKind, me
 
 	validate_bootstrap_params(seed, resamples, u64(samples.len))!
 	mut est := 0.0
+	mut sample_min := 0.0
+	mut sample_max := 0.0
 	if estimator == .mean {
-		min_v, max_v, _ := scan_bounds(samples)
+		sample_min, sample_max, _ = scan_bounds(samples)
 		mean_tb := two_band_sum_samples(samples)
-		est = two_band_mean_to_f64_clamped(mean_tb, min_v, max_v)!
+		est = two_band_mean_to_f64_clamped(mean_tb, sample_min, sample_max)!
 	} else {
 		mut work := alloc_f64_buf(samples.len)!
 		defer {
@@ -242,12 +251,7 @@ pub fn confidence_interval(samples []f64, level f64, estimator EstimatorKind, me
 	for r := 0; r < resamples; r++ {
 		est_r := if estimator == .mean {
 			tb_r := bootstrap_two_band_sum(samples, mut rng)!
-			v_r, exp_r := tb_r.scaled_mean()
-			if exp_r != 0 {
-				math.ldexp(v_r, -exp_r)
-			} else {
-				v_r
-			}
+			two_band_mean_to_f64_clamped(tb_r, sample_min, sample_max)!
 		} else {
 			// Percentile bootstrap CI uses linear_r7 by convention when no QuantileMethod is specified.
 			bootstrap_median_draw(samples, .linear_r7, mut draw, mut rng)!
@@ -310,10 +314,7 @@ struct WelchInternal {
 	res      WelchTestResult
 	se_val   f64
 	se_exp   int
-	diff_val f64
-	diff_exp int
-	base_val f64
-	base_exp int
+	base_pos bool
 }
 
 // welch_t_test_internal computes Welch's t-test with exact two-band mean differences
@@ -327,9 +328,10 @@ fn welch_t_test_internal(baseline []f64, candidate []f64) !WelchInternal {
 	min_b, max_b, max_abs_b := scan_bounds(candidate)
 	tb_a := two_band_sum_samples(baseline)
 	tb_b := two_band_sum_samples(candidate)
-	diff_val, diff_exp := two_band_mean_diff(tb_a, tb_b)
-	base_val, base_exp := tb_a.scaled_mean()
-	if !math.is_finite(diff_val) || !math.is_finite(base_val) {
+	diff_num := two_band_diff_num(tb_a, tb_b)
+	diff_v, _ := finalize_two_band_total(diff_num.es_hi, diff_num.es_lo)
+	base_v, _ := finalize_two_band_total(tb_a.es_hi, tb_a.es_lo)
+	if !math.is_finite(diff_v) || !math.is_finite(base_v) {
 		return errors.new_literal(err_overflow, .invalid_input, 'welch mean difference overflow')
 	}
 
@@ -358,7 +360,7 @@ fn welch_t_test_internal(baseline []f64, candidate []f64) !WelchInternal {
 
 	if min_a == max_a && min_b == max_b {
 		df_deg := f64(baseline.len) + f64(candidate.len) - 2.0
-		if diff_val == 0.0 {
+		if diff_v == 0.0 {
 			return WelchInternal{
 				res:      WelchTestResult{
 					t_stat:     0.0
@@ -370,10 +372,7 @@ fn welch_t_test_internal(baseline []f64, candidate []f64) !WelchInternal {
 				}
 				se_val:   0.0
 				se_exp:   scale_exp
-				diff_val: 0.0
-				diff_exp: 0
-				base_val: base_val
-				base_exp: base_exp
+				base_pos: base_v > 0.0
 			}
 		}
 		return WelchInternal{
@@ -387,10 +386,7 @@ fn welch_t_test_internal(baseline []f64, candidate []f64) !WelchInternal {
 			}
 			se_val:   0.0
 			se_exp:   scale_exp
-			diff_val: diff_val
-			diff_exp: diff_exp
-			base_val: base_val
-			base_exp: base_exp
+			base_pos: base_v > 0.0
 		}
 	}
 	if scale == 0.0 {
@@ -420,7 +416,12 @@ fn welch_t_test_internal(baseline []f64, candidate []f64) !WelchInternal {
 	if !math.is_finite(se_scaled) {
 		return errors.new_literal(err_overflow, .invalid_input, 'welch standard error overflow')
 	}
-	t_stat := scaled_ratio(diff_val, diff_exp, se_scaled, scale_exp)
+	se_den, se_ok := two_band_exp_add_scaled_prod(TwoBandExp{}, se_scaled, f64(baseline.len) * f64(candidate.len),
+		scale_exp)
+	if !se_ok {
+		return errors.new_literal(err_overflow, .invalid_input, 'welch standard error overflow')
+	}
+	t_stat := two_band_div_exact_f64(diff_num, se_den)
 	if !math.is_finite(t_stat) {
 		return errors.new_literal(err_overflow, .invalid_input, 'welch t_stat overflow')
 	}
@@ -436,10 +437,7 @@ fn welch_t_test_internal(baseline []f64, candidate []f64) !WelchInternal {
 		}
 		se_val:   se_scaled
 		se_exp:   scale_exp
-		diff_val: diff_val
-		diff_exp: diff_exp
-		base_val: base_val
-		base_exp: base_exp
+		base_pos: base_v > 0.0
 	}
 }
 
@@ -699,19 +697,23 @@ pub fn compare_samples(baseline []f64, candidate []f64, cfg CompareConfig) !Comp
 	mut has_rel_change := false
 	mut speedup := 0.0
 	mut has_speedup := false
+	mut mean_diff_num := TwoBandExp{}
+	mut mean_base_den := TwoBandExp{}
 
 	if cfg.estimator == .mean {
 		tb_a := two_band_sum_samples(baseline)
 		tb_b := two_band_sum_samples(candidate)
-		diff_v, diff_e := two_band_mean_diff(tb_a, tb_b)
-		base_v, base_e := tb_a.scaled_mean()
-		cand_v, cand_e := tb_b.scaled_mean()
-		abs_diff = if diff_e != 0 { math.ldexp(diff_v, -diff_e) } else { diff_v }
+		mean_diff_num = two_band_diff_num(tb_a, tb_b)
+		mean_base_den = two_band_scale_int(tb_a, f64(tb_b.n))
+		mean_cand_den := two_band_scale_int(tb_b, f64(tb_a.n))
+		abs_diff = two_band_div_scalar_exact_f64(mean_diff_num, f64(tb_a.n) * f64(tb_b.n))
 		if !math.is_finite(abs_diff) {
 			return errors.new_literal(err_overflow, .invalid_input, 'abs_diff overflow')
 		}
+		base_v, _ := finalize_two_band_total(tb_a.es_hi, tb_a.es_lo)
+		cand_v, _ := finalize_two_band_total(tb_b.es_hi, tb_b.es_lo)
 		if base_v > 0.0 {
-			rc := scaled_ratio(diff_v, diff_e, base_v, base_e)
+			rc := two_band_div_exact_f64(mean_diff_num, mean_base_den)
 			if math.is_finite(rc) {
 				rel_change = rc
 				has_rel_change = true
@@ -719,9 +721,9 @@ pub fn compare_samples(baseline []f64, candidate []f64, cfg CompareConfig) !Comp
 		}
 		if base_v > 0.0 && cand_v > 0.0 {
 			sp := if cfg.direction == .lower_is_better {
-				scaled_ratio(base_v, base_e, cand_v, cand_e)
+				two_band_div_exact_f64(mean_base_den, mean_cand_den)
 			} else {
-				scaled_ratio(cand_v, cand_e, base_v, base_e)
+				two_band_div_exact_f64(mean_cand_den, mean_base_den)
 			}
 			if math.is_finite(sp) {
 				speedup = sp
@@ -790,20 +792,17 @@ pub fn compare_samples(baseline []f64, candidate []f64, cfg CompareConfig) !Comp
 		if cfg.decision_rule == .welch_and_threshold {
 			mut margin_s := 0.0
 			if !welch_res.degenerate {
-				t_crit := student_t_critical(1.0 - 0.5 * cfg.alpha, welch_res.df)!
+				t_crit := -student_t_critical(0.5 * cfg.alpha, welch_res.df)!
 				margin_s = t_crit * wi.se_val
 			}
-			abs_lo_v, abs_lo_e, lo_ok := scaled_sum2(wi.diff_val, wi.diff_exp, -margin_s,
+			nn := f64(baseline.len) * f64(candidate.len)
+			lo_num, lo_ok := two_band_exp_add_scaled_prod(mean_diff_num, -margin_s, nn,
 				wi.se_exp)
-			abs_hi_v, abs_hi_e, hi_ok := scaled_sum2(wi.diff_val, wi.diff_exp, margin_s,
+			hi_num, hi_ok := two_band_exp_add_scaled_prod(mean_diff_num, margin_s, nn,
 				wi.se_exp)
-			abs_est := if wi.diff_exp != 0 {
-				math.ldexp(wi.diff_val, -wi.diff_exp)
-			} else {
-				wi.diff_val
-			}
-			abs_lo := if abs_lo_e != 0 { math.ldexp(abs_lo_v, -abs_lo_e) } else { abs_lo_v }
-			abs_hi := if abs_hi_e != 0 { math.ldexp(abs_hi_v, -abs_hi_e) } else { abs_hi_v }
+			abs_est := abs_diff
+			abs_lo := if lo_ok { two_band_div_scalar_exact_f64(lo_num, nn) } else { math.nan() }
+			abs_hi := if hi_ok { two_band_div_scalar_exact_f64(hi_num, nn) } else { math.nan() }
 			if math.is_finite(margin_s) && lo_ok && hi_ok && math.is_finite(abs_est)
 				&& math.is_finite(abs_lo) && math.is_finite(abs_hi) {
 				abs_diff_ci = ConfidenceInterval{
@@ -814,10 +813,18 @@ pub fn compare_samples(baseline []f64, candidate []f64, cfg CompareConfig) !Comp
 					method:           .student_t
 					valid:            true
 				}
-				if has_rel_change && wi.base_val > 0.0 {
-					rel_est := scaled_ratio(wi.diff_val, wi.diff_exp, wi.base_val, wi.base_exp)
-					rel_lo := scaled_ratio(abs_lo_v, abs_lo_e, wi.base_val, wi.base_exp)
-					rel_hi := scaled_ratio(abs_hi_v, abs_hi_e, wi.base_val, wi.base_exp)
+				if has_rel_change && wi.base_pos {
+					rel_est := rel_change
+					rel_lo := if margin_s == 0.0 {
+						rel_est
+					} else {
+						two_band_div_exact_f64(lo_num, mean_base_den)
+					}
+					rel_hi := if margin_s == 0.0 {
+						rel_est
+					} else {
+						two_band_div_exact_f64(hi_num, mean_base_den)
+					}
 					if math.is_finite(rel_est) && math.is_finite(rel_lo) && math.is_finite(rel_hi) {
 						rel_change_ci = ConfidenceInterval{
 							estimate:         rel_est
@@ -881,11 +888,12 @@ pub fn compare_samples(baseline []f64, candidate []f64, cfg CompareConfig) !Comp
 			if cfg.estimator == .mean {
 				tb_b := bootstrap_two_band_sum(baseline, mut rng_b)!
 				tb_c := bootstrap_two_band_sum(candidate, mut rng_c)!
-				d_v, d_e := two_band_mean_diff(tb_b, tb_c)
-				eb_v, eb_e := tb_b.scaled_mean()
-				d = if d_e != 0 { math.ldexp(d_v, -d_e) } else { d_v }
+				d_num := two_band_diff_num(tb_b, tb_c)
+				d = two_band_div_scalar_exact_f64(d_num, f64(tb_b.n) * f64(tb_c.n))
+				eb_v, _ := finalize_two_band_total(tb_b.es_hi, tb_b.es_lo)
 				if math.is_finite(d) && eb_v > 0.0 {
-					rc := scaled_ratio(d_v, d_e, eb_v, eb_e)
+					b_den := two_band_scale_int(tb_b, f64(tb_c.n))
+					rc := two_band_div_exact_f64(d_num, b_den)
 					if math.is_finite(rc) {
 						rel_r = rc
 						rel_ok = true

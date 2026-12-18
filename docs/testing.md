@@ -1,9 +1,9 @@
 # Verification Strategy — `radoxv/bench`
 
 Verification separates native unit and mathematical-law suites, Linux
-`-gc none` ASan/LSan/UBSan checks, static policy linting, documentation and
-import audits, external consumer probes, Windows cross-check, and
-owner-controlled DRIFT contract gates.
+`-gc none` ASan/LSan/UBSan and ThreadSanitizer checks, static policy linting,
+documentation and import audits, external consumer probes, Windows cross-check,
+and owner-controlled DRIFT contract gates.
 
 ## Verification Gates
 
@@ -16,6 +16,8 @@ owner-controlled DRIFT contract gates.
 | `make vet` | Every `.v` file across root, submodules (including `*_test.v`), and `examples/` | 0 diagnostics (empty stdout and stderr) |
 | `make test` (`python3 tools/test.py`) | Every `*_test.v` + `examples/**/main.v` (GC default) | All unit, boundary, negative, file-backed, and law suites pass; examples exit 0 |
 | `make lsan` | Every `*_test.v` and `examples/*/main.v` compiled under `-gc none` + GCC ASan/LSan/UBSan | **0 leaks** (`LSAN_OPTIONS=exitcode=23`), 0 ASan/UBSan/UAF/OOB findings |
+| `make tsan` | `counters/` atomic ID and allocator telemetry suites (`TSAN_TESTS`) compiled under `-gc none` + GCC ThreadSanitizer (`-O1 -g -fsanitize=thread`, `setarch -R`) | **0 data races** (`TSAN_OPTIONS=halt_on_error=1`), 0 flakes |
+| `make check-ci` | Full local gate (`make check`) plus `make tsan` | All verification gates and ThreadSanitizer pass |
 | `make lint` | `vlint` schema v2 config and semantic rules (`gc_none = true`, `v_version` matching `.v-version`) | 0 errors and **0 warnings** |
 | `make drift-check` | `.drift/` config, profile, and 4 contracts | `drift check .drift` passes with 0 findings |
 | `make drift-gate` | Local development DRIFT pilot (`bridge-provenance` + `tools/drift/tests/` + fresh contract mutants) | All 4 contracts `verified` and mutants `killed` (after owner approval; release uses `bash tools/drift/run-drift.sh release`) |
