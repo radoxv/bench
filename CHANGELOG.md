@@ -4,6 +4,8 @@ All notable changes to `radoxv/bench` are documented in this file.
 
 ## [Unreleased]
 
+
+- **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
 ## 0.4.2
 - **`bench.analysis` (`analysis/distribution.v`, `analysis/compare.v`):**
   eliminate 1-ULP overshoot on exact threshold comparisons (such as
