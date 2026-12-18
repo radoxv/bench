@@ -4,6 +4,7 @@ All notable changes to `radoxv/bench` are documented in this file.
 
 ## [Unreleased]
 
+## 0.4.2
 - **`bench.analysis` (`analysis/distribution.v`, `analysis/compare.v`):**
   eliminate 1-ULP overshoot on exact threshold comparisons (such as
   `[1.17]*15` vs `[1.2285]*2` at `min_effect_ratio = 0.05` and repeating binary
