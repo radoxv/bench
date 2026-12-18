@@ -7,7 +7,7 @@
 ## 1. Version & Local Error Codes (`50000..50099`)
 
 ```v
-pub const version = '0.4.1'
+pub const version = '0.4.2'
 pub const max_label_len = 64
 pub const max_run_samples = 25_000
 
