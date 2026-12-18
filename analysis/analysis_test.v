@@ -2125,3 +2125,263 @@ fn test_welch_large_scale_invariance() {
 	w_tie := welch_t_test(tie_base, tie_up) or { panic(err.msg()) }
 	assert w_tie.has_t_stat && w_tie.t_stat > 0.0
 }
+
+fn test_signoff9_exact_threshold_ratio_no_1ulp_overshoot() {
+	// Adv-Signoff9 #1: [1.17]*15 vs [1.2285]*2 at exact threshold 0.05 has exact relative
+	// change slightly below 0.05 (no 1-ULP overshoot to 0.05000000000000001 -> .no_change).
+	mut b15 := []f64{len: 15, cap: 15, init: 1.17}
+	mut c2 := []f64{len: 2, cap: 2, init: 1.2285}
+	defer {
+		unsafe {
+			b15.free()
+			c2.free()
+		}
+	}
+	cmp_w := compare_samples(b15, c2, CompareConfig{
+		direction:        .lower_is_better
+		estimator:        .mean
+		decision_rule:    .welch_and_threshold
+		quantile_method:  .linear_r7
+		outlier_policy:   .none
+		alpha:            0.05
+		min_effect_ratio: 0.05
+		min_samples:      2
+	}) or { panic(err.msg()) }
+	assert cmp_w.has_rel_change && cmp_w.has_rel_change_ci
+	assert cmp_w.rel_change <= 0.05
+	assert cmp_w.rel_change_ci.upper <= 0.05
+	assert cmp_w.verdict == .no_change
+
+	seed := check.new_seed(91, 92, .xoshiro256ss_v1) or { panic(err.msg()) }
+	cmp_b := compare_samples(b15, c2, CompareConfig{
+		direction:           .lower_is_better
+		estimator:           .mean
+		decision_rule:       .bootstrap_ci_and_threshold
+		quantile_method:     .linear_r7
+		outlier_policy:      .none
+		alpha:               0.05
+		min_effect_ratio:    0.05
+		min_samples:         2
+		bootstrap_seed:      seed
+		bootstrap_resamples: 200
+	}) or { panic(err.msg()) }
+	assert cmp_b.has_rel_change_ci && cmp_b.rel_change_ci.upper <= 0.05
+	assert cmp_b.verdict == .no_change
+
+	// Repeating-quotient double-rounding edge: na=15, nb=5, exact rel <= 0.05 must stay .no_change.
+	sa_v := 1.0 + 34.0 * math.ldexp(1.0, -52)
+	sb_v := math.f64_from_bits(math.f64_bits(sa_v * (5.0 / 15.0) * 1.05))
+	mut b_rep := []f64{len: 15, cap: 15, init: 0.0}
+	mut c_rep := []f64{len: 5, cap: 5, init: 0.0}
+	b_rep[0] = sa_v
+	c_rep[0] = sb_v
+	defer {
+		unsafe {
+			b_rep.free()
+			c_rep.free()
+		}
+	}
+	cmp_rep := compare_samples(b_rep, c_rep, CompareConfig{
+		direction:        .lower_is_better
+		estimator:        .mean
+		decision_rule:    .welch_and_threshold
+		quantile_method:  .linear_r7
+		outlier_policy:   .none
+		alpha:            0.05
+		min_effect_ratio: 0.05
+		min_samples:      2
+	}) or { panic(err.msg()) }
+	assert cmp_rep.rel_change <= 0.05
+}
+
+fn test_signoff9_extreme_alpha_symmetric_lower_tail_t_crit() {
+	// Adv-Signoff9 #2: alpha = 3 * 2^-53 loses 33.3% tail accuracy via 1.0 - 0.5*alpha;
+	// symmetric -student_t_critical(0.5 * alpha, df) preserves exact tail probability.
+	alpha := 3.0 * math.ldexp(1.0, -53)
+	level := 1.0 - alpha
+	pair := [0.0, 2.0]
+	defer {
+		unsafe { pair.free() }
+	}
+	expected_t1 := -student_t_critical(0.5 * alpha, 1.0) or { panic(err.msg()) }
+	ci := confidence_interval(pair, level, .mean, .student_t, check.Seed{}, 0) or {
+		panic(err.msg())
+	}
+	half_w := ci.upper - ci.estimate
+	assert math.abs(half_w - expected_t1) / expected_t1 < 1e-10
+
+	cmp := compare_samples(pair, pair, CompareConfig{
+		direction:        .lower_is_better
+		estimator:        .mean
+		decision_rule:    .welch_and_threshold
+		quantile_method:  .linear_r7
+		outlier_policy:   .none
+		alpha:            alpha
+		min_effect_ratio: 0.05
+		min_samples:      2
+	}) or { panic(err.msg()) }
+	expected_t2 := -student_t_critical(0.5 * alpha, 2.0) or { panic(err.msg()) }
+	expected_w := expected_t2 * math.sqrt(2.0)
+	assert cmp.abs_diff_ci.valid
+	assert math.abs(cmp.abs_diff_ci.upper - expected_w) / expected_w < 1e-10
+}
+
+fn test_signoff9_constant_sample_ci_no_1ulp_drift() {
+	// Adv-Signoff9 #3: constant sample [0.1, 0.1, 0.1] must produce exact 0.1 endpoints
+	// without 0.3 / 3.0 1-ULP drift in both Student-t and bootstrap percentile CIs.
+	c01 := [0.1, 0.1, 0.1]
+	defer {
+		unsafe { c01.free() }
+	}
+	ci_t := confidence_interval(c01, 0.95, .mean, .student_t, check.Seed{}, 0) or {
+		panic(err.msg())
+	}
+	assert ci_t.estimate == 0.1 && ci_t.lower == 0.1 && ci_t.upper == 0.1
+
+	seed := check.new_seed(93, 94, .xoshiro256ss_v1) or { panic(err.msg()) }
+	ci_b := confidence_interval(c01, 0.95, .mean, .bootstrap_percentile, seed, 200) or {
+		panic(err.msg())
+	}
+	assert ci_b.estimate == 0.1 && ci_b.lower == 0.1 && ci_b.upper == 0.1
+}
+
+fn test_round1_review_exact_rounding_and_cross_rule_invariants() {
+	scfg := SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}
+	u := math.ldexp(1.0, -1074)
+
+	// Rev-R1 MED #1: wide-span half-ULP tie [2^1000, 2^947, 2^-400, 0.0] rounds up via 3-band sticky.
+	wide_tie := [math.ldexp(1.0, 1000), math.ldexp(1.0, 947), math.ldexp(1.0, -400), 0.0]
+	defer {
+		unsafe { wide_tie.free() }
+	}
+	ci_wt := confidence_interval(wide_tie, 0.95, .mean, .student_t, check.Seed{}, 0) or {
+		panic(err.msg())
+	}
+	assert math.f64_bits(ci_wt.estimate) == math.f64_bits(math.ldexp(1.0 + math.ldexp(1.0, -52),
+		998))
+
+	// Adv-R1 MED #4: cross-band cancellation residual -2^-552 must not override larger low-band +2^-501.
+	xband := [4.0, math.ldexp(1.0, -51), math.ldexp(1.0, -500),
+		-(math.ldexp(1.0, -500) + math.ldexp(1.0, -552)), math.ldexp(1.0, -501), 0.0, 0.0, 0.0]
+	defer {
+		unsafe { xband.free() }
+	}
+	sxb := summarize(xband, scfg) or { panic(err.msg()) }
+	assert math.f64_bits(sxb.mean) == math.f64_bits(0.5 + math.ldexp(1.0, -53))
+
+	// Adv-R1 MED #5A: subnormal mean [6755399441055746 * u, 0, 0] rounds once onto subnormal lattice (2251799813685249u).
+	sub_m := [6755399441055746.0 * u, 0.0, 0.0]
+	defer {
+		unsafe { sub_m.free() }
+	}
+	ssm := summarize(sub_m, scfg) or { panic(err.msg()) }
+	assert ssm.mean == 2251799813685249.0 * u
+
+	// Adv-R1 MED #5B: subnormal relative change [4, u] vs [4, 7u] = 6u/(4+u) < 1.5u rounds to 1u.
+	b_subr := [4.0, u]
+	c_subr := [4.0, 7.0 * u]
+	defer {
+		unsafe {
+			b_subr.free()
+			c_subr.free()
+		}
+	}
+	cmp_subr := compare_samples(b_subr, c_subr, CompareConfig{
+		direction:        .lower_is_better
+		estimator:        .mean
+		decision_rule:    .welch_and_threshold
+		quantile_method:  .linear_r7
+		outlier_policy:   .none
+		alpha:            0.05
+		min_effect_ratio: 0.05
+		min_samples:      2
+	}) or { panic(err.msg()) }
+	assert cmp_subr.has_rel_change && cmp_subr.rel_change == u
+
+	// Adv-R1 HIGH #2: provisional quotient overflow boundary [b]*3 vs [b*max_f64]*3 resolves to finite max_f64.
+	b_ovf := math.ldexp(0.9, -1000)
+	c_ovf := b_ovf * math.max_f64
+	b_h2 := [b_ovf, b_ovf, b_ovf]
+	c_h2 := [c_ovf, c_ovf, c_ovf]
+	defer {
+		unsafe {
+			b_h2.free()
+			c_h2.free()
+		}
+	}
+	cmp_h2 := compare_samples(b_h2, c_h2, CompareConfig{
+		direction:        .lower_is_better
+		estimator:        .mean
+		decision_rule:    .welch_and_threshold
+		quantile_method:  .linear_r7
+		outlier_policy:   .none
+		alpha:            0.05
+		min_effect_ratio: 0.05
+		min_samples:      2
+	}) or { panic(err.msg()) }
+	assert cmp_h2.has_rel_change && cmp_h2.rel_change == math.max_f64
+	assert cmp_h2.has_rel_change_ci && cmp_h2.verdict == .regressed
+
+	// Adv-R1 HIGH #1: cross-rule verdict consistency on [3]*10 vs [4]*10 at threshold 1.0/3.0.
+	mut b3 := []f64{len: 10, cap: 10, init: 3.0}
+	mut c4 := []f64{len: 10, cap: 10, init: 4.0}
+	defer {
+		unsafe {
+			b3.free()
+			c4.free()
+		}
+	}
+	thresh := 1.0 / 3.0
+	seed := check.new_seed(95, 96, .xoshiro256ss_v1) or { panic(err.msg()) }
+	cmp_w34 := compare_samples(b3, c4, CompareConfig{
+		direction:        .lower_is_better
+		estimator:        .mean
+		decision_rule:    .welch_and_threshold
+		quantile_method:  .linear_r7
+		outlier_policy:   .none
+		alpha:            0.05
+		min_effect_ratio: thresh
+		min_samples:      2
+	}) or { panic(err.msg()) }
+	cmp_b34 := compare_samples(b3, c4, CompareConfig{
+		direction:           .lower_is_better
+		estimator:           .mean
+		decision_rule:       .bootstrap_ci_and_threshold
+		quantile_method:     .linear_r7
+		outlier_policy:      .none
+		alpha:               0.05
+		min_effect_ratio:    thresh
+		min_samples:         2
+		bootstrap_seed:      seed
+		bootstrap_resamples: 200
+	}) or { panic(err.msg()) }
+	cmp_c34 := compare_samples(b3, c4, CompareConfig{
+		direction:           .lower_is_better
+		estimator:           .mean
+		decision_rule:       .conservative_all
+		quantile_method:     .linear_r7
+		outlier_policy:      .none
+		alpha:               0.05
+		min_effect_ratio:    thresh
+		min_samples:         2
+		bootstrap_seed:      seed
+		bootstrap_resamples: 200
+	}) or { panic(err.msg()) }
+	assert cmp_w34.rel_change == thresh && cmp_b34.rel_change == thresh
+		&& cmp_c34.rel_change == thresh
+	assert cmp_w34.verdict == .no_change
+	assert cmp_b34.verdict == .no_change
+	assert cmp_c34.verdict == .no_change
+
+	// Adv-R2 LOW #4: negative underflowed exact quotient [-u, 0.0] preserves -0.0 sign bit.
+	neg_uf := [-u, 0.0]
+	defer {
+		unsafe { neg_uf.free() }
+	}
+	s_nuf := summarize(neg_uf, scfg) or { panic(err.msg()) }
+	assert math.f64_bits(s_nuf.mean) == (u64(1) << 63)
+}

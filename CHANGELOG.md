@@ -2,6 +2,39 @@
 
 All notable changes to `radoxv/bench` are documented in this file.
 
+## [Unreleased]
+
+- **`bench.analysis` (`analysis/distribution.v`, `analysis/compare.v`):**
+  eliminate 1-ULP overshoot on exact threshold comparisons (such as
+  `[1.17]*15` vs `[1.2285]*2` at `min_effect_ratio = 0.05` and repeating binary
+  quotients) and keep cross-rule threshold verdicts consistent via single-rounded
+  three-band IEEE-754 division (`two_band_div_exact_f64`) directly onto the
+  destination normal/subnormal lattice; compute upper Student-t critical values
+  via the symmetric lower tail `-student_t_critical(0.5 * alpha, df)` to avoid
+  complement cancellation at extreme `alpha` (`3 * 2^-53`); and eliminate
+  1-ULP endpoint drift on constant samples (`[0.1, 0.1, 0.1]`) in both
+  Student-t and bootstrap percentile `confidence_interval` paths.
+- **`bench.baseline` (`baseline/baseline.v`):** tighten `summary_wire_error`
+  in the subnormal variance/standard-error regime (stack-only exact
+  `(variance, std_dev, std_err)` tuple membership across current `summarize()`
+  and legacy v0.4.0 Welford orderings for `n == 2` and `n == 3` rejecting forged
+  `1u` variance on `summarize([0, 2^-537])`, cross-producer tuples, and
+  unattainable intermediate values while preserving genuine outputs; tightened
+  `n >= 4` subnormal Popoviciu/Welford variance bound with discrete per-step
+  ceiling; and exact IEEE-754 monotonicity `std_err` lattice bounds intersected
+  with spread bounds rejecting forged `std_err = 5u` on `summarize([0, 2u])`
+  and impossible subnormal shifts), and reject `cv_valid = false, cv = 0`
+  whenever `std_dev / |mean|` is finite and computable while preserving v0.4.0
+  compatibility for `mean == 0`, `count == 1`, and non-finite `cv`.
+- **`bench.counters` & CI (`counters/counters_test.v`, `Makefile`,
+  `.github/workflows/ci.yml`, `docs/testing.md`, `README.md`):** add
+  multi-threaded `spawn` ThreadSanitizer tests exercising atomic `CounterSet`
+  and `AllocTracker` ID generators under `-gc none`, add `make tsan` and
+  `make check-ci`, and enable `run_tsan: true` in CI.
+- **Tooling (`tools/drift/cli-version`, `vlint.toml`):** bump pinned DRIFT CLI
+  version to `0.16.2` and enable `build-prod-lto-perf = "warn"` and
+  `mem-unsafe-mut-alias-hazard = "error"` in `vlint.toml` (74/74 rules).
+
 ## 0.4.1
 - **`bench.analysis` (`analysis/compare.v`, `analysis/distribution.v`, `analysis/student_t.v`):**
   guard `.welch_and_threshold` `abs_diff_ci` and `rel_change_ci` against

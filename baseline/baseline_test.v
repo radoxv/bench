@@ -1613,6 +1613,7 @@ fn test_save_file_does_not_clobber_unrelated_dot_tmp() {
 		p999:            2.998e-310
 		iqr:             2.5e-310 - 1.5e-310
 		mad:             1e-310
+		cv_valid:        true
 		quantile_method: .linear_r7
 		outlier_policy:  .none
 		valid:           true
@@ -2359,4 +2360,524 @@ fn test_save_file_does_not_clobber_unrelated_dot_tmp() {
 		loaded_long.destroy()
 		_ = unsafe { C.bench_baseline_remove_file(&char(long_path.str)) }
 	}
+}
+
+fn test_signoff9_subnormal_variance_0z_rejects_1u() {
+	scfg := analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}
+	z537 := math.ldexp(1.0, -537)
+	u1074 := math.ldexp(1.0, -1074)
+
+	// Adv-Signoff9 #4: summarize([0, 2^-537]) has true variance 0.5u -> rounded 0.0;
+	// mutating only variance from 0.0 to 1u must fail closed.
+	s0z_data := [0.0, z537]
+	defer {
+		unsafe { s0z_data.free() }
+	}
+	s0z := analysis.summarize(s0z_data, scfg) or { panic(err) }
+	assert s0z.variance == 0.0
+	assert summary_wire_error(s0z) == ''
+	forged_0z_1u := analysis.DistributionSummary{
+		...s0z
+		variance: u1074
+	}
+	assert summary_wire_error(forged_0z_1u) != ''
+
+	// Valid neighbor [0, nextafter(2^-537, +inf)] genuinely rounds variance to 1u (and rejects 0.0).
+	z_next := math.f64_from_bits(math.f64_bits(z537) + 1)
+	s0zn_data := [0.0, z_next]
+	defer {
+		unsafe { s0zn_data.free() }
+	}
+	s0zn := analysis.summarize(s0zn_data, scfg) or { panic(err) }
+	assert s0zn.variance == u1074
+	assert summary_wire_error(s0zn) == ''
+	forged_0zn_0 := analysis.DistributionSummary{
+		...s0zn
+		variance: 0.0
+	}
+	assert summary_wire_error(forged_0zn_0) != ''
+}
+
+fn test_signoff9_subnormal_std_err_2u_rejects_5u() {
+	scfg := analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}
+	u1074 := math.ldexp(1.0, -1074)
+
+	// Adv-Signoff9 #5: summarize([0, 2u]) must reject forged std_err = 5u (and 2u),
+	// while accepting genuine subnormal summaries [0, u] and [0, 3u].
+	s2u_data := [0.0, 2.0 * u1074]
+	s1u_data := [0.0, u1074]
+	s3u_data := [0.0, 3.0 * u1074]
+	defer {
+		unsafe {
+			s2u_data.free()
+			s1u_data.free()
+			s3u_data.free()
+		}
+	}
+	s2u := analysis.summarize(s2u_data, scfg) or { panic(err) }
+	s1u := analysis.summarize(s1u_data, scfg) or { panic(err) }
+	s3u := analysis.summarize(s3u_data, scfg) or { panic(err) }
+	assert summary_wire_error(s2u) == ''
+	assert summary_wire_error(s1u) == ''
+	assert summary_wire_error(s3u) == ''
+	forged_2u_se5 := analysis.DistributionSummary{
+		...s2u
+		std_err: 5.0 * u1074
+	}
+	assert summary_wire_error(forged_2u_se5) != ''
+	forged_2u_se2 := analysis.DistributionSummary{
+		...s2u
+		std_err: 2.0 * u1074
+	}
+	assert summary_wire_error(forged_2u_se2) != ''
+}
+
+fn test_signoff9_cv_valid_false_rejected_when_computable() {
+	scfg := analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}
+
+	// Adv-Signoff9 #6: reject cv_valid = false, cv = 0 when cv is finite & computable
+	// (e.g. summarize([1, 3])), while preserving v0.4.0 compatibility when mean == 0 or count == 1.
+	s13_data := [1.0, 3.0]
+	s00_data := [0.0, 0.0]
+	s1_data := [2.0]
+	defer {
+		unsafe {
+			s13_data.free()
+			s00_data.free()
+			s1_data.free()
+		}
+	}
+	s13 := analysis.summarize(s13_data, scfg) or { panic(err) }
+	s00 := analysis.summarize(s00_data, scfg) or { panic(err) }
+	s1 := analysis.summarize(s1_data, scfg) or { panic(err) }
+	assert s13.cv_valid && summary_wire_error(s13) == ''
+	assert !s00.cv_valid && summary_wire_error(s00) == ''
+	assert !s1.cv_valid && summary_wire_error(s1) == ''
+	forged_13_nocv := analysis.DistributionSummary{
+		...s13
+		cv_valid: false
+		cv:       0.0
+	}
+	assert summary_wire_error(forged_13_nocv) != ''
+}
+
+fn test_round1_review_baseline_subnormal_wire_invariants() {
+	scfg := analysis.SummaryConfig{
+		quantile_method: .linear_r7
+		outlier_policy:  .none
+		trim_fraction:   0.0
+	}
+	z537 := math.ldexp(1.0, -537)
+	u1074 := math.ldexp(1.0, -1074)
+
+	// Rev-R1 MED #2 & Adv-R1 HIGH #3: genuine summarize() subnormal pairs pass discrete membership.
+	p_adv3 := [1.9e-155, 1.08e-154]
+	p_rev2a := [math.f64_from_bits(u64(0x1ff_d928f181b5d9d)),
+		math.f64_from_bits(u64(0x201_24177aff5e510))]
+	p_rev2b := [math.f64_from_bits(u64(0x1fa_a325ec5860290)),
+		math.f64_from_bits(u64(0x1ff_8f16f55ca5bed))]
+	defer {
+		unsafe {
+			p_adv3.free()
+			p_rev2a.free()
+			p_rev2b.free()
+		}
+	}
+	s_adv3 := analysis.summarize(p_adv3, scfg) or { panic(err) }
+	s_rev2a := analysis.summarize(p_rev2a, scfg) or { panic(err) }
+	s_rev2b := analysis.summarize(p_rev2b, scfg) or { panic(err) }
+	assert summary_wire_error(s_adv3) == ''
+	assert summary_wire_error(s_rev2a) == ''
+	assert summary_wire_error(s_rev2b) == ''
+
+	// Adv-R1 MED #6: discrete pair variance rejects unattainable intermediate 4u on [2^-483, 2^-483 + 4z]
+	// (attainable set is {0u, 8u, 16u}).
+	a483 := math.ldexp(1.0, -483)
+	b483 := a483 + 4.0 * z537
+	p_adv6 := [a483, b483]
+	defer {
+		unsafe { p_adv6.free() }
+	}
+	s_adv6 := analysis.summarize(p_adv6, scfg) or { panic(err) }
+	assert summary_wire_error(s_adv6) == ''
+	forged_4u := analysis.DistributionSummary{
+		...s_adv6
+		variance: 4.0 * u1074
+		std_dev:  2.0 * z537
+		std_err:  (2.0 * z537) / math.sqrt(2.0)
+		cv:       (2.0 * z537) / math.abs(s_adv6.mean)
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_4u) != ''
+
+	// Adv-R1 MED #7: n == 3 subnormal [0, 0, 39/32*z] rejects impossible variance = 1u.
+	p_adv7 := [0.0, 0.0, (39.0 / 32.0) * z537]
+	defer {
+		unsafe { p_adv7.free() }
+	}
+	s_adv7 := analysis.summarize(p_adv7, scfg) or { panic(err) }
+	assert s_adv7.variance == 0.0 && summary_wire_error(s_adv7) == ''
+	forged_adv7 := analysis.DistributionSummary{
+		...s_adv7
+		variance: u1074
+		std_dev:  z537
+		std_err:  z537 / math.sqrt(3.0)
+		cv:       z537 / math.abs(s_adv7.mean)
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_adv7) != ''
+
+	// Adv-R1 MED #8: near-subnormal-boundary [0, 2^-1022] rejects forged std_err shifted by 2u or 1000u.
+	p_adv8 := [0.0, math.ldexp(1.0, -1022)]
+	defer {
+		unsafe { p_adv8.free() }
+	}
+	s_adv8 := analysis.summarize(p_adv8, scfg) or { panic(err) }
+	assert summary_wire_error(s_adv8) == ''
+	forged_adv8_1000 := analysis.DistributionSummary{
+		...s_adv8
+		std_err: s_adv8.std_err + 1000.0 * u1074
+	}
+	forged_adv8_2 := analysis.DistributionSummary{
+		...s_adv8
+		std_err: s_adv8.std_err + 2.0 * u1074
+	}
+	assert summary_wire_error(forged_adv8_1000) != ''
+	assert summary_wire_error(forged_adv8_2) != ''
+
+	// Adv-R2 MED #1: n == 3 subnormal [2^-485, 2^-485, 2^-485 + 32z] rejects forged variance = 441u.
+	a485 := math.ldexp(1.0, -485)
+	p_r2_1 := [a485, a485, a485 + 32.0 * z537]
+	defer {
+		unsafe { p_r2_1.free() }
+	}
+	s_r2_1 := analysis.summarize(p_r2_1, scfg) or { panic(err) }
+	assert summary_wire_error(s_r2_1) == ''
+	forged_r2_1 := analysis.DistributionSummary{
+		...s_r2_1
+		variance: 441.0 * u1074
+		std_dev:  21.0 * z537
+		std_err:  (21.0 * z537) / math.sqrt(3.0)
+		cv:       (21.0 * z537) / math.abs(s_r2_1.mean)
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_r2_1) != ''
+
+	// Adv-R2 MED #2: n == 2 subnormal [2^-485, 2^-485 + z] rejects cross-producer tuple
+	// (variance = 1u paired with current std_dev = sqrt(0.5)*z).
+	p_r2_2 := [a485, a485 + z537]
+	defer {
+		unsafe { p_r2_2.free() }
+	}
+	s_r2_2 := analysis.summarize(p_r2_2, scfg) or { panic(err) }
+	assert s_r2_2.variance == 0.0 && summary_wire_error(s_r2_2) == ''
+	forged_r2_2 := analysis.DistributionSummary{
+		...s_r2_2
+		variance: u1074
+	}
+	assert summary_wire_error(forged_r2_2) != ''
+
+	// Adv-R2 MED #3A & #3B: subnormal and normal-to-subnormal std_err reject impossible +2u shifts
+	// on both n == 2 and n == 3 (exercising both pair tuple matching and general std_err lattice bounds).
+	p_r2_3a := [0.0, math.ldexp(515.0 / 512.0, -1022)]
+	p_r2_3b := [0.0, math.ldexp(1.5, -1022)]
+	p_r2_3a3 := [0.0, 0.0, math.ldexp(515.0 / 512.0, -1022)]
+	p_r2_3b3 := [0.0, 0.0, math.ldexp(2.0, -1022)]
+	defer {
+		unsafe {
+			p_r2_3a.free()
+			p_r2_3b.free()
+			p_r2_3a3.free()
+			p_r2_3b3.free()
+		}
+	}
+	s_r2_3a := analysis.summarize(p_r2_3a, scfg) or { panic(err) }
+	s_r2_3b := analysis.summarize(p_r2_3b, scfg) or { panic(err) }
+	s_r2_3a3 := analysis.summarize(p_r2_3a3, scfg) or { panic(err) }
+	s_r2_3b3 := analysis.summarize(p_r2_3b3, scfg) or { panic(err) }
+	assert summary_wire_error(s_r2_3a) == '' && summary_wire_error(s_r2_3b) == ''
+	assert summary_wire_error(s_r2_3a3) == '' && summary_wire_error(s_r2_3b3) == ''
+	forged_r2_3a := analysis.DistributionSummary{
+		...s_r2_3a
+		std_err: s_r2_3a.std_err + 2.0 * u1074
+	}
+	forged_r2_3b := analysis.DistributionSummary{
+		...s_r2_3b
+		std_err: s_r2_3b.std_err + 2.0 * u1074
+	}
+	forged_r2_3a3 := analysis.DistributionSummary{
+		...s_r2_3a3
+		std_err: s_r2_3a3.std_err + 2.0 * u1074
+	}
+	forged_r2_3b3 := analysis.DistributionSummary{
+		...s_r2_3b3
+		std_err: s_r2_3b3.std_err + 2.0 * u1074
+	}
+	assert summary_wire_error(forged_r2_3a) != ''
+	assert summary_wire_error(forged_r2_3b) != ''
+	assert summary_wire_error(forged_r2_3a3) != ''
+	assert summary_wire_error(forged_r2_3b3) != ''
+
+	// Adv-R3 MED #1 & Adv-R4 LOW #1: adjacent-float triple [2^-485, 2^-485, 2^-485 + z] rejects
+	// impossible variance = 2u, while genuine legacy Welford [2^-485, 2^-485 + z, 2^-485 + z]
+	// ascending produces attainable variance = 1u and passes.
+	p_r3_1 := [a485, a485, a485 + z537]
+	p_r3_1_w := [a485, a485 + z537, a485 + z537]
+	defer {
+		unsafe {
+			p_r3_1.free()
+			p_r3_1_w.free()
+		}
+	}
+	s_r3_1 := analysis.summarize(p_r3_1, scfg) or { panic(err) }
+	s_r3_1_w := analysis.summarize(p_r3_1_w, scfg) or { panic(err) }
+	assert summary_wire_error(s_r3_1) == '' && summary_wire_error(s_r3_1_w) == ''
+	legacy_r3_1u := analysis.DistributionSummary{
+		...s_r3_1_w
+		mean:         a485
+		trimmed_mean: a485
+		variance:     u1074
+		std_dev:      z537
+		std_err:      z537 / math.sqrt(3.0)
+		cv:           z537 / a485
+		cv_valid:     true
+	}
+	assert summary_wire_error(legacy_r3_1u) == ''
+
+	// Adv-Signoff MED & Rev-Signoff LOW: cross-build unfused + FMA legacy Welford triple acceptance
+	// on [A + 8h, A + h, A + h] (A = 2^-486, h = 2^-538): unfused gives 4u, FMA gives 3u, forged 5u fails.
+	a486 := math.ldexp(1.0, -486)
+	h538 := math.ldexp(1.0, -538)
+	p_fma := [a486 + 8.0 * h538, a486 + h538, a486 + h538]
+	defer {
+		unsafe { p_fma.free() }
+	}
+	s_fma := analysis.summarize(p_fma, scfg) or { panic(err) }
+	assert summary_wire_error(s_fma) == ''
+	sd_3u := math.sqrt(3.0 * u1074)
+	legacy_fma_3u := analysis.DistributionSummary{
+		...s_fma
+		variance: 3.0 * u1074
+		std_dev:  sd_3u
+		std_err:  sd_3u / math.sqrt(3.0)
+		cv:       sd_3u / math.abs(s_fma.mean)
+		cv_valid: true
+	}
+	assert summary_wire_error(legacy_fma_3u) == ''
+	sd_4u := math.sqrt(4.0 * u1074)
+	legacy_unfused_4u_a := analysis.DistributionSummary{
+		...s_fma
+		variance: 4.0 * u1074
+		std_dev:  sd_4u
+		std_err:  sd_4u / math.sqrt(3.0)
+		cv:       sd_4u / math.abs(s_fma.mean)
+		cv_valid: true
+	}
+	assert summary_wire_error(legacy_unfused_4u_a) == ''
+	sd_5u := math.sqrt(5.0 * u1074)
+	forged_fma_5u := analysis.DistributionSummary{
+		...s_fma
+		variance: 5.0 * u1074
+		std_dev:  sd_5u
+		std_err:  sd_5u / math.sqrt(3.0)
+		cv:       sd_5u / math.abs(s_fma.mean)
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_fma_5u) != ''
+
+	// Rev-Final MED: [A + 9h, A, A + 2h] isolates unfused legacy Welford (4u) from both
+	// current summarize (6u) and all 6 FMA-contracted Welford permutations ({5u, 6u}).
+	p_unfused := [a486 + 9.0 * h538, a486, a486 + 2.0 * h538]
+	defer {
+		unsafe { p_unfused.free() }
+	}
+	s_unfused := analysis.summarize(p_unfused, scfg) or { panic(err) }
+	assert summary_wire_error(s_unfused) == ''
+	legacy_unfused_4u := analysis.DistributionSummary{
+		...s_unfused
+		variance: 4.0 * u1074
+		std_dev:  sd_4u
+		std_err:  sd_4u / math.sqrt(3.0)
+		cv:       sd_4u / math.abs(s_unfused.mean)
+		cv_valid: true
+	}
+	assert summary_wire_error(legacy_unfused_4u) == ''
+	sd_2u := math.sqrt(2.0 * u1074)
+	forged_r3_2u := analysis.DistributionSummary{
+		...s_r3_1
+		variance: 2.0 * u1074
+		std_dev:  sd_2u
+		std_err:  sd_2u / math.sqrt(3.0)
+		cv:       sd_2u / math.abs(s_r3_1.mean)
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_r3_2u) != ''
+
+	// Adv-R4 MED #2: [2^-485, 2^-485, 2^-485 + 2z] rejects impossible variance = 4u
+	// (attainable set: current {1u}, legacy Welford {1u, 2u}).
+	p_r4_2 := [a485, a485, a485 + 2.0 * z537]
+	defer {
+		unsafe { p_r4_2.free() }
+	}
+	s_r4_2 := analysis.summarize(p_r4_2, scfg) or { panic(err) }
+	assert summary_wire_error(s_r4_2) == ''
+	forged_r4_4u := analysis.DistributionSummary{
+		...s_r4_2
+		variance: 4.0 * u1074
+		std_dev:  2.0 * z537
+		std_err:  (2.0 * z537) / math.sqrt(3.0)
+		cv:       (2.0 * z537) / math.abs(s_r4_2.mean)
+		cv_valid: true
+	}
+	assert summary_wire_error(forged_r4_4u) != ''
+
+	// Adv-R3 MED #2: [0, 0, 3 * 2^-1022] (std_err == 2^-1022) rejects forged subnormal std_err = N - 4096u.
+	min_norm := math.ldexp(1.0, -1022)
+	p_r3_2 := [0.0, 0.0, 3.0 * min_norm]
+	defer {
+		unsafe { p_r3_2.free() }
+	}
+	s_r3_2 := analysis.summarize(p_r3_2, scfg) or { panic(err) }
+	assert s_r3_2.std_err == min_norm && summary_wire_error(s_r3_2) == ''
+	forged_r3_2 := analysis.DistributionSummary{
+		...s_r3_2
+		std_err: min_norm - 4096.0 * u1074
+	}
+	assert summary_wire_error(forged_r3_2) != ''
+
+	// Adv-R3 MED #3 & Rev-R4/Adv-R4 MED #1:
+	// [0, 0, 2u] rejects forged std_err = 0.0 and forged (std_dev = 2u, std_err = u);
+	// [0, 0, u] (genuine std_dev = u, std_err = 0) rejects forged std_err = u.
+	p_r3_3 := [0.0, 0.0, 2.0 * u1074]
+	p_r4_1 := [0.0, 0.0, u1074]
+	defer {
+		unsafe {
+			p_r3_3.free()
+			p_r4_1.free()
+		}
+	}
+	s_r3_3 := analysis.summarize(p_r3_3, scfg) or { panic(err) }
+	s_r4_1 := analysis.summarize(p_r4_1, scfg) or { panic(err) }
+	assert s_r3_3.std_dev == u1074 && s_r3_3.std_err == u1074 && summary_wire_error(s_r3_3) == ''
+	assert s_r4_1.std_dev == u1074 && s_r4_1.std_err == 0.0 && summary_wire_error(s_r4_1) == ''
+	forged_r3_3 := analysis.DistributionSummary{
+		...s_r3_3
+		std_err: 0.0
+	}
+	forged_r4_2u_sd := analysis.DistributionSummary{
+		...s_r3_3
+		std_dev: 2.0 * u1074
+		std_err: u1074
+		cv:      (2.0 * u1074) / math.abs(s_r3_3.mean)
+	}
+	forged_r4_1u_se := analysis.DistributionSummary{
+		...s_r4_1
+		std_err: u1074
+	}
+	assert summary_wire_error(forged_r3_3) != ''
+	assert summary_wire_error(forged_r4_2u_sd) != ''
+	assert summary_wire_error(forged_r4_1u_se) != ''
+
+	// Rev-R3 LOW #2, Rev-R4 LOW & Adv-R3 LOW #4: verify bit-exact parity of stack-only
+	// pair_current_dispersion and triple_current_dispersion against analysis.summarize
+	// across subnormal, 2^-1022, 1e-290, 2^-537, and 2^-485 regimes, plus explicit
+	// legacy v0.4.0 Welford acceptance in both sample orders.
+	parity_scales := [u1074, min_norm, 1e-290, z537, a485]!
+	mut pair_buf := []f64{len: 2, cap: 2}
+	mut triple_buf := []f64{len: 3, cap: 3}
+	defer {
+		unsafe {
+			pair_buf.free()
+			triple_buf.free()
+		}
+	}
+	for sc in parity_scales {
+		for k in 1 .. 16 {
+			a_v := if sc == a485 { sc } else { f64(k - 1) * sc * 0.25 }
+			b_v := if sc == a485 { sc + f64(k) * z537 } else { a_v + f64(k) * sc * 0.375 }
+			pair_buf[0] = a_v
+			pair_buf[1] = b_v
+			sp := analysis.summarize(pair_buf, scfg) or { panic(err) }
+			vp, sdp, sep := pair_current_dispersion(a_v, b_v)
+			assert math.f64_bits(vp) == math.f64_bits(sp.variance)
+			assert math.f64_bits(sdp) == math.f64_bits(sp.std_dev)
+			assert math.f64_bits(sep) == math.f64_bits(sp.std_err)
+			assert summary_wire_error(sp) == ''
+
+			m_v := if k % 3 == 0 {
+				a_v
+			} else if k % 3 == 1 {
+				b_v
+			} else {
+				0.5 * (a_v + b_v)
+			}
+			triple_buf[0] = a_v
+			triple_buf[1] = m_v
+			triple_buf[2] = b_v
+			st := analysis.summarize(triple_buf, scfg) or { panic(err) }
+			vt, sdt, set := triple_current_dispersion(st.min, st.p50, st.max)
+			assert math.f64_bits(vt) == math.f64_bits(st.variance)
+			assert math.f64_bits(sdt) == math.f64_bits(st.std_dev)
+			assert math.f64_bits(set) == math.f64_bits(st.std_err)
+			assert summary_wire_error(st) == ''
+		}
+	}
+	v_p1, sd_p1, se_p1 := pair_current_dispersion(p_adv3[0], p_adv3[1])
+	assert math.f64_bits(v_p1) == math.f64_bits(s_adv3.variance)
+	assert math.f64_bits(sd_p1) == math.f64_bits(s_adv3.std_dev)
+	assert math.f64_bits(se_p1) == math.f64_bits(s_adv3.std_err)
+	v_p2, sd_p2, se_p2 := pair_current_dispersion(p_rev2a[0], p_rev2a[1])
+	assert math.f64_bits(v_p2) == math.f64_bits(s_rev2a.variance)
+	assert math.f64_bits(sd_p2) == math.f64_bits(s_rev2a.std_dev)
+	assert math.f64_bits(se_p2) == math.f64_bits(s_rev2a.std_err)
+	// Legacy Welford ascending [a485, a485 + z] -> (1u, z, z/sqrt(2)) and descending -> (0, 0, 0).
+	legacy_r2_w1 := analysis.DistributionSummary{
+		...s_r2_2
+		variance: u1074
+		std_dev:  z537
+		std_err:  z537 / math.sqrt(2.0)
+		cv:       z537 / math.abs(s_r2_2.mean)
+		cv_valid: true
+	}
+	legacy_r2_w2 := analysis.DistributionSummary{
+		...s_r2_2
+		variance: 0.0
+		std_dev:  0.0
+		std_err:  0.0
+		cv:       0.0
+		cv_valid: true
+	}
+	assert summary_wire_error(legacy_r2_w1) == ''
+	assert summary_wire_error(legacy_r2_w2) == ''
+	// Legacy Welford [a483, a483 + 4z] ascending -> (16u, 4z, 4z/sqrt(2)) and descending -> (0, 0, 0).
+	legacy_adv6_w1 := analysis.DistributionSummary{
+		...s_adv6
+		variance: 16.0 * u1074
+		std_dev:  4.0 * z537
+		std_err:  (4.0 * z537) / math.sqrt(2.0)
+		cv:       (4.0 * z537) / math.abs(s_adv6.mean)
+		cv_valid: true
+	}
+	legacy_adv6_w2 := analysis.DistributionSummary{
+		...s_adv6
+		variance: 0.0
+		std_dev:  0.0
+		std_err:  0.0
+		cv:       0.0
+		cv_valid: true
+	}
+	assert summary_wire_error(legacy_adv6_w1) == ''
+	assert summary_wire_error(legacy_adv6_w2) == ''
 }

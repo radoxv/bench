@@ -1084,3 +1084,155 @@ fn test_budget_gauge() {
 		expect_err_code(err, err_closed)
 	}
 }
+
+const tsan_worker_count = 4
+const tsan_iters_per_worker = 32
+
+struct ConcurrentAtomicWorkerArg {
+mut:
+	set_ids     [tsan_iters_per_worker]u64
+	tracker_ids [tsan_iters_per_worker]u64
+	ok          bool
+}
+
+fn concurrent_atomic_counters_worker(arg_ptr voidptr) bool {
+	mut arg := unsafe { &ConcurrentAtomicWorkerArg(arg_ptr) }
+	mut st := &MockProviderState{
+		start_raw:        10
+		end_raw:          42
+		start_enabled_ns: 100
+		end_enabled_ns:   200
+		start_running_ns: 100
+		end_running_ns:   200
+	}
+	defer {
+		unsafe { free(st) }
+	}
+	mut specs := []CounterSpec{len: 1, cap: 1, init: CounterSpec{
+		kind:        .cpu_cycles
+		bit_width:   64
+		wrap_policy: .single_wrap
+	}}
+	defer {
+		unsafe { specs.free() }
+	}
+
+	for i := 0; i < tsan_iters_per_worker; i++ {
+		mut set := open(CounterSetConfig{
+			backend:      .custom_provider
+			open_policy:  .require_all
+			specs:        specs
+			custom_open:  mock_open
+			custom_read:  mock_read
+			custom_close: mock_close
+			user_data:    voidptr(st)
+		}) or {
+			errors.destroy_error(err)
+			return false
+		}
+		arg.set_ids[i] = set.set_id()
+		st.phase = 0
+		s0 := set.read() or {
+			set.close()
+			errors.destroy_error(err)
+			return false
+		}
+		st.phase = 1
+		s1 := set.read() or {
+			set.close()
+			errors.destroy_error(err)
+			return false
+		}
+		d := diff(s0, s1) or {
+			set.close()
+			errors.destroy_error(err)
+			return false
+		}
+		set.close()
+		ent := d.at(0) or {
+			errors.destroy_error(err)
+			return false
+		}
+		if !ent.is_exact() || (ent.raw() or { 0 }) != 32 {
+			return false
+		}
+
+		mut tr := new_alloc_tracker() or {
+			errors.destroy_error(err)
+			return false
+		}
+		arg.tracker_ids[i] = tr.tracker_id()
+		a0 := tr.snapshot() or {
+			errors.destroy_error(err)
+			return false
+		}
+		tr.record_alloc(64) or {
+			errors.destroy_error(err)
+			return false
+		}
+		tr.record_free(64) or {
+			errors.destroy_error(err)
+			return false
+		}
+		a1 := tr.snapshot() or {
+			errors.destroy_error(err)
+			return false
+		}
+		ad := diff_alloc(a0, a1) or {
+			errors.destroy_error(err)
+			return false
+		}
+		if !ad.available || ad.allocs_delta != 1 || ad.frees_delta != 1
+			|| ad.net_live_bytes_delta != 0 {
+			return false
+		}
+	}
+	arg.ok = true
+	return true
+}
+
+fn test_concurrent_atomic_id_counters_tsan() {
+	mut args := []ConcurrentAtomicWorkerArg{len: tsan_worker_count, cap: tsan_worker_count}
+	defer {
+		unsafe { args.free() }
+	}
+	mut threads := []thread bool{cap: tsan_worker_count}
+	for i := 0; i < tsan_worker_count; i++ {
+		threads << spawn concurrent_atomic_counters_worker(voidptr(unsafe { &args[i] }))
+	}
+	mut results := threads.wait()
+	defer {
+		unsafe {
+			threads.free()
+			results.free()
+		}
+	}
+	assert results.len == tsan_worker_count
+	total := tsan_worker_count * tsan_iters_per_worker
+	mut all_set_ids := []u64{len: total, cap: total}
+	mut all_tracker_ids := []u64{len: total, cap: total}
+	defer {
+		unsafe {
+			all_set_ids.free()
+			all_tracker_ids.free()
+		}
+	}
+	mut idx := 0
+	for w := 0; w < tsan_worker_count; w++ {
+		assert results[w] && args[w].ok
+		for k := 0; k < tsan_iters_per_worker; k++ {
+			sid := args[w].set_ids[k]
+			tid := args[w].tracker_ids[k]
+			assert sid != 0 && tid != 0
+			all_set_ids[idx] = sid
+			all_tracker_ids[idx] = tid
+			idx++
+		}
+	}
+	for i := 0; i < total; i++ {
+		for j := i + 1; j < total; j++ {
+			assert all_set_ids[i] != all_set_ids[j]
+			assert all_tracker_ids[i] != all_tracker_ids[j]
+		}
+	}
+}

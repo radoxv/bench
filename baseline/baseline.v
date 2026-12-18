@@ -417,6 +417,174 @@ fn round_half_to_even_nonneg(x f64) f64 {
 	return if math.mod(f, 2.0) == 0.0 { f } else { f + 1.0 }
 }
 
+struct SmallExactSum {
+mut:
+	partials [16]f64
+	len      int
+}
+
+fn (mut es SmallExactSum) add(x_in f64) {
+	mut x := x_in
+	if x == 0.0 {
+		return
+	}
+	mut i := 0
+	for j := 0; j < es.len; j++ {
+		mut y := es.partials[j]
+		if math.abs(x) < math.abs(y) {
+			tmp := x
+			x = y
+			y = tmp
+		}
+		hi := x + y
+		lo := y - (hi - x)
+		if lo != 0.0 {
+			es.partials[i] = lo
+			i++
+		}
+		x = hi
+	}
+	if i < 16 {
+		es.partials[i] = x
+		i++
+	} else {
+		es.partials[15] += x
+	}
+	es.len = i
+}
+
+fn (es SmallExactSum) total() f64 {
+	if es.len == 0 {
+		return 0.0
+	}
+	mut hi := es.partials[es.len - 1]
+	for j := es.len - 2; j >= 0; j-- {
+		yr := es.partials[j]
+		x := hi
+		hi = x + yr
+		lo := yr - (hi - x)
+		if lo != 0.0 {
+			next_sign := if j > 0 { es.partials[j - 1] } else { 0.0 }
+			if (lo < 0.0 && next_sign < 0.0) || (lo > 0.0 && next_sign > 0.0) {
+				y := lo * 2.0
+				adj := hi + y
+				if y == adj - hi {
+					hi = adj
+				}
+			}
+			break
+		}
+	}
+	return hi
+}
+
+// pair_current_dispersion mirrors analysis.summarize([a, b]) dispersion for 0 <= a < b < 2e-150
+// using stack-only Shewchuk expansions with 0 heap allocations.
+fn pair_current_dispersion(a f64, b f64) (f64, f64, f64) {
+	scale_exp := if b > 0.0 && b < 1e-290 { 100 } else { 0 }
+	xa := if scale_exp != 0 { math.ldexp(a, scale_exp) } else { a }
+	xb := if scale_exp != 0 { math.ldexp(b, scale_exp) } else { b }
+	mut es := SmallExactSum{}
+	es.add(xa)
+	es.add(xb)
+	mean_hi := es.total() / 2.0
+	m_hi := math.f64_from_bits(math.f64_bits(mean_hi) & u64(0xffff_ffff_f800_0000))
+	m_lo := mean_hi - m_hi
+	mut res := SmallExactSum{}
+	for i := 0; i < es.len; i++ {
+		res.add(es.partials[i])
+	}
+	res.add(-(m_hi * 2.0))
+	res.add(-(m_lo * 2.0))
+	mean_lo := res.total() / 2.0
+	d0 := (xa - mean_hi) - mean_lo
+	d1 := (xb - mean_hi) - mean_lo
+	max_dev := math.max(math.abs(d0), math.abs(d1))
+	if max_dev == 0.0 {
+		return 0.0, 0.0, 0.0
+	}
+	u0 := d0 / max_dev
+	u1 := d1 / max_dev
+	mut ss := SmallExactSum{}
+	ss.add(u0 * u0)
+	ss.add(u1 * u1)
+	inv_df := ss.total()
+	sd_s := math.sqrt(inv_df) * max_dev
+	sd := if scale_exp != 0 { math.ldexp(sd_s, -scale_exp) } else { sd_s }
+	vv_s := inv_df * max_dev * max_dev
+	vv := if scale_exp != 0 { math.ldexp(vv_s, -2 * scale_exp) } else { vv_s }
+	se_s := sd_s / math.sqrt(2.0)
+	se := if scale_exp != 0 { math.ldexp(se_s, -scale_exp) } else { se_s }
+	return vv, sd, se
+}
+
+// triple_current_dispersion mirrors analysis.summarize([a, b, c]) dispersion for 0 <= a <= b <= c < 2e-150
+// using stack-only Shewchuk expansions with 0 heap allocations.
+fn triple_current_dispersion(a f64, b f64, c f64) (f64, f64, f64) {
+	scale_exp := if c > 0.0 && c < 1e-290 { 100 } else { 0 }
+	xa := if scale_exp != 0 { math.ldexp(a, scale_exp) } else { a }
+	xb := if scale_exp != 0 { math.ldexp(b, scale_exp) } else { b }
+	xc := if scale_exp != 0 { math.ldexp(c, scale_exp) } else { c }
+	mut es := SmallExactSum{}
+	es.add(xa)
+	es.add(xb)
+	es.add(xc)
+	mean_hi := es.total() / 3.0
+	m_hi := math.f64_from_bits(math.f64_bits(mean_hi) & u64(0xffff_ffff_f800_0000))
+	m_lo := mean_hi - m_hi
+	mut res := SmallExactSum{}
+	for i := 0; i < es.len; i++ {
+		res.add(es.partials[i])
+	}
+	res.add(-(m_hi * 3.0))
+	res.add(-(m_lo * 3.0))
+	mean_lo := res.total() / 3.0
+	d0 := (xa - mean_hi) - mean_lo
+	d1 := (xb - mean_hi) - mean_lo
+	d2 := (xc - mean_hi) - mean_lo
+	max_dev := math.max(math.abs(d0), math.max(math.abs(d1), math.abs(d2)))
+	if max_dev == 0.0 {
+		return 0.0, 0.0, 0.0
+	}
+	u0 := d0 / max_dev
+	u1 := d1 / max_dev
+	u2 := d2 / max_dev
+	mut ss := SmallExactSum{}
+	ss.add(u0 * u0)
+	ss.add(u1 * u1)
+	ss.add(u2 * u2)
+	inv_df := ss.total() / 2.0
+	sd_s := math.sqrt(inv_df) * max_dev
+	sd := if scale_exp != 0 { math.ldexp(sd_s, -scale_exp) } else { sd_s }
+	vv_s := inv_df * max_dev * max_dev
+	vv := if scale_exp != 0 { math.ldexp(vv_s, -2 * scale_exp) } else { vv_s }
+	se_s := sd_s / math.sqrt(3.0)
+	se := if scale_exp != 0 { math.ldexp(se_s, -scale_exp) } else { se_s }
+	return vv, sd, se
+}
+
+fn welford_triple_dispersions(x0 f64, x1 f64, x2 f64, sq3 f64) (f64, f64, f64, f64, f64, f64) {
+	mut m := x0
+	d1 := x1 - m
+	m += d1 / 2.0
+	m2_1 := d1 * (x1 - m)
+	d2 := x2 - m
+	m += d2 / 3.0
+	d2_2 := x2 - m
+	// Real compiler barrier (bench.black_box_f64) prevents FMA contraction under -O2 -mfma
+	// for the unfused branch, while math.fma computes the exact contracted legacy accumulation.
+	p2 := bench.black_box_f64(d2 * d2_2)
+	v_u_raw := (m2_1 + p2) / 2.0
+	v_u := if v_u_raw == 0.0 { 0.0 } else { v_u_raw }
+	sd_u := math.sqrt(v_u)
+	se_u := sd_u / sq3
+	v_f_raw := math.fma(d2, d2_2, m2_1) / 2.0
+	v_f := if v_f_raw == 0.0 { 0.0 } else { v_f_raw }
+	sd_f := math.sqrt(v_f)
+	se_f := sd_f / sq3
+	return v_u, sd_u, se_u, v_f, sd_f, se_f
+}
+
 fn summary_wire_error(s analysis.DistributionSummary) string {
 	if s.has_dispersion != (s.count >= 2) {
 		return 'invalid summary dispersion flag'
@@ -462,13 +630,60 @@ fn summary_wire_error(s analysis.DistributionSummary) string {
 				return 'std_dev does not match sqrt(variance)'
 			}
 		}
-		exp_se := s.std_dev / math.sqrt(f64(s.count))
+		min_norm := math.ldexp(1.0, -1022)
+		sqn := math.sqrt(f64(s.count))
+		exp_se := s.std_dev / sqn
 		if exp_se >= 1e-300 {
 			if math.abs(s.std_err - exp_se) > 1e-12 * exp_se {
 				return 'std_err does not match std_dev / sqrt(count)'
 			}
-		} else if math.abs(s.std_err - exp_se) > math.max(1e-12 * exp_se, 4.0 * math.ldexp(1.0,
-			-1074)) {
+		} else if s.std_dev == 0.0 {
+			if s.std_err != 0.0 {
+				return 'std_err does not match std_dev / sqrt(count)'
+			}
+		} else if s.std_dev <= min_norm {
+			// Exact IEEE-754 monotonicity bound on pre-rounding scaled sd_s in 2^100 coordinates,
+			// intersected with the exact [min_spread, max_popoviciu] range of samples in [min, max].
+			sd_100 := math.ldexp(s.std_dev, 100)
+			half_u_100 := math.ldexp(0.5, -974)
+			sd_odd := (math.f64_bits(s.std_dev) & u64(1)) == u64(1)
+			mut sd_lo_100 := sd_100 - half_u_100
+			mut sd_hi_100 := if s.std_dev == min_norm { sd_100 } else { sd_100 + half_u_100 }
+			if sd_odd {
+				sd_lo_100 = math.f64_from_bits(math.f64_bits(sd_lo_100) + 1)
+				sd_hi_100 = math.f64_from_bits(math.f64_bits(sd_hi_100) - 1)
+			}
+			if s.min < s.max && (s.max - s.min) < 1e200 {
+				r_100 := math.ldexp(s.max - s.min, 100)
+				half_lo := f64(s.count / 2)
+				half_hi := f64(s.count - s.count / 2)
+				spread_lo_100 := (r_100 / math.sqrt(2.0 * f64(s.count - 1))) * (1.0 - 1e-12)
+				spread_hi_100 := (r_100 * math.sqrt((half_lo * half_hi) / (f64(s.count) * f64(s.count - 1)))) * (1.0 + 1e-12)
+				if spread_lo_100 > sd_lo_100 {
+					sd_lo_100 = spread_lo_100
+				}
+				if spread_hi_100 < sd_hi_100 {
+					sd_hi_100 = spread_hi_100
+				}
+			}
+			if s.std_err != exp_se || s.max < 1e-290 {
+				if sd_lo_100 > sd_hi_100 {
+					return 'std_err does not match std_dev / sqrt(count)'
+				}
+				se_lo := if sd_lo_100 > 0.0 { math.ldexp(sd_lo_100 / sqn, -100) } else { 0.0 }
+				se_hi := math.ldexp(sd_hi_100 / sqn, -100)
+				if s.std_err < se_lo || s.std_err > se_hi {
+					return 'std_err does not match std_dev / sqrt(count)'
+				}
+			}
+		} else if exp_se <= min_norm || s.std_err < min_norm {
+			// Strictly normal std_dev < 1e-290 is bijective under ldexp(..., 100); only the
+			// scaled-producer value and direct legacy Welford quotient are attainable.
+			se_cur := math.ldexp(math.ldexp(s.std_dev, 100) / sqn, -100)
+			if s.std_err != se_cur && s.std_err != exp_se {
+				return 'std_err does not match std_dev / sqrt(count)'
+			}
+		} else if math.abs(s.std_err - exp_se) > 1e-12 * exp_se {
 			return 'std_err does not match std_dev / sqrt(count)'
 		}
 		if s.min < s.max {
@@ -477,9 +692,10 @@ fn summary_wire_error(s analysis.DistributionSummary) string {
 			// coarsest representable spacing inside [s.min, s.max]. Above 1 ULP, n == 2 uses
 			// the exact closed-form Welford floor sqrt(0.5 * (1 - ulp/r)) * r; n > 2 uses
 			// max(0.25, 1 - 3/sqrt(r/ulp)). In the subnormal variance regime (< 1e-300),
-			// legacy Welford variance = m2 / (n - 1) satisfies m2 <= floor(min(S + 0.5*(n-1), 2*S))
-			// (since round_to_even(t) <= min(t + 0.5, 2*t) for all t >= 0) and single-step
-			// delta*delta2 <= ((n-1)/n)*raw_range^2.
+			// n == 2 checks exact (variance, std_dev, std_err) tuple membership across
+			// {current summarize, legacy Welford [min, max], legacy Welford [max, min]};
+			// n > 2 uses exact Popoviciu sum-of-squares with Welford drift, discrete
+			// per-step product ceiling, and strict round_to_even(x) < 2*x ceiling.
 			max_ulp := s.max - math.f64_from_bits(math.f64_bits(s.max) - 1)
 			eps_u := if s.count == 2 { 0.5 } else { 1.0 }
 			if raw_range > max_ulp {
@@ -510,14 +726,96 @@ fn summary_wire_error(s analysis.DistributionSummary) string {
 				// Exact Popoviciu maximum with Welford drift allowance, capped at worst-case stagnated SD <= raw_range.
 				math.min(raw_range * 1.005, exact_max_sd * (1.01 + 0.5 * f64(s.count) / r_ulps))
 			}
-			if s.variance > 0.0 && sd_hi < 1e-150 {
+			if s.count == 2 && sd_hi < 2e-150 {
+				v_cur, sd_cur, se_cur := pair_current_dispersion(s.min, s.max)
+				v1_raw := (s.max - s.min) * (s.max - (s.min + (s.max - s.min) / 2.0))
+				v2_raw := (s.min - s.max) * (s.min - (s.max + (s.min - s.max) / 2.0))
+				v1 := if v1_raw == 0.0 { 0.0 } else { v1_raw }
+				v2 := if v2_raw == 0.0 { 0.0 } else { v2_raw }
+				sd1 := math.sqrt(v1)
+				sd2 := math.sqrt(v2)
+				se1 := sd1 / sqn
+				se2 := sd2 / sqn
+				match_cur := s.variance == v_cur && s.std_dev == sd_cur && s.std_err == se_cur
+				match_w1 := s.variance == v1 && s.std_dev == sd1 && s.std_err == se1
+				match_w2 := s.variance == v2 && s.std_dev == sd2 && s.std_err == se2
+				v_hi := math.max(v_cur, math.max(v1, v2))
+				if s.variance > v_hi {
+					return 'variance exceeds Popoviciu upper bound'
+				}
+				if !match_cur && !match_w1 && !match_w2 {
+					return 'std_dev does not match sqrt(variance)'
+				}
+				sd_hi_q := math.max(sd_cur, math.max(sd1, sd2))
+				if sd_hi_q > sd_hi {
+					sd_hi = sd_hi_q
+				}
+			} else if s.count == 3 && sd_hi < 2e-150 {
+				// For count == 3, both linear_r7 and nearest_rank set p50 == sorted[1],
+				// uniquely determining the multiset (min, p50, max). Check exact
+				// (variance, std_dev, std_err) membership across current summarize()
+				// and all 6 legacy v0.4.0 Welford permutations (0 heap allocations).
+				a := s.min
+				b := s.p50
+				c := s.max
+				v_cur, sd_cur, se_cur := triple_current_dispersion(a, b, c)
+				mut matched := s.variance == v_cur && s.std_dev == sd_cur && s.std_err == se_cur
+				mut v_hi := v_cur
+				mut sd_hi_q := sd_cur
+				perms := [
+					[a, b, c]!,
+					[a, c, b]!,
+					[b, a, c]!,
+					[b, c, a]!,
+					[c, a, b]!,
+					[c, b, a]!,
+				]!
+				for p in perms {
+					vu, sdu, seu, vf, sdf, sef := welford_triple_dispersions(p[0], p[1],
+						p[2], sqn)
+					if vu > v_hi {
+						v_hi = vu
+					}
+					if vf > v_hi {
+						v_hi = vf
+					}
+					if sdu > sd_hi_q {
+						sd_hi_q = sdu
+					}
+					if sdf > sd_hi_q {
+						sd_hi_q = sdf
+					}
+					if (s.variance == vu && s.std_dev == sdu && s.std_err == seu)
+						|| (s.variance == vf && s.std_dev == sdf && s.std_err == sef) {
+						matched = true
+					}
+				}
+				if s.variance > v_hi {
+					return 'variance exceeds Popoviciu upper bound'
+				}
+				if !matched {
+					return 'std_dev does not match sqrt(variance)'
+				}
+				if sd_hi_q > sd_hi {
+					sd_hi = sd_hi_q
+				}
+			} else if s.variance > 0.0 && sd_hi < 2e-150 {
+				nf := f64(s.count)
 				nf1 := f64(s.count - 1)
-				hi_z := math.ldexp(sd_hi, 537)
-				s_u := nf1 * (hi_z * hi_z)
-				mut m2_max := math.floor(math.min(s_u + 0.5 * nf1, 2.0 * s_u))
+				half_lo := f64(s.count / 2)
+				half_hi := f64(s.count - s.count / 2)
 				r_z := math.ldexp(raw_range, 537)
 				ulp_z := math.ldexp(max_ulp, 537)
-				if r_z * ((nf1 / f64(s.count)) * r_z + ulp_z) <= 0.5 {
+				r_ulps := raw_range / max_ulp
+				exact_ss_u := ((half_lo * half_hi) / nf) * (r_z * r_z)
+				drift_mult := 1.0 + 0.5 * nf / r_ulps
+				s_u := math.min(nf1 * (r_z * r_z) * (1.0 + 1e-12), exact_ss_u * drift_mult * drift_mult * (1.0 + 1e-12))
+				two_s := 2.0 * s_u
+				m2_from_2s := if two_s > 0.0 { math.ceil(two_s) - 1.0 } else { 0.0 }
+				step_max_u := math.ldexp(raw_range * raw_range, 1074)
+				mut m2_max := math.min(math.min(math.floor(s_u + 0.5 * nf1), m2_from_2s),
+					nf1 * step_max_u)
+				if r_z * ((nf1 / nf) * r_z + ulp_z) <= 0.5 {
 					m2_max = 0.0
 				}
 				var_max_u := round_half_to_even_nonneg(m2_max / nf1)
@@ -537,12 +835,16 @@ fn summary_wire_error(s analysis.DistributionSummary) string {
 				return 'std_dev exceeds Popoviciu upper bound'
 			}
 		}
-		if s.cv_valid {
+		if s.mean != 0.0 {
 			exp_cv := s.std_dev / math.abs(s.mean)
-			if !math.is_finite(exp_cv)
-				|| (exp_cv == 0.0 && s.cv != 0.0)
-				|| (exp_cv > 0.0 && math.abs(s.cv - exp_cv) > 1e-12 * exp_cv) {
-				return 'cv does not match std_dev / |mean|'
+			if s.cv_valid {
+				if !math.is_finite(exp_cv)
+					|| (exp_cv == 0.0 && s.cv != 0.0)
+					|| (exp_cv > 0.0 && math.abs(s.cv - exp_cv) > 1e-12 * exp_cv) {
+					return 'cv does not match std_dev / |mean|'
+				}
+			} else if math.is_finite(exp_cv) {
+				return 'missing cv_valid for finite cv'
 			}
 		}
 	}

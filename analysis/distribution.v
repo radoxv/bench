@@ -553,6 +553,12 @@ fn (es ExactSum) total() f64 {
 	return es.total_with_sticky(0.0)
 }
 
+struct TwoBandExp {
+mut:
+	es_hi ExactSum
+	es_lo ExactSum
+}
+
 // TwoBandSum keeps exact Shewchuk expansions in two non-overflowing, non-subnormal bands:
 // |x| >= 2^-500 scaled by 2^-60 (es_hi) and |x| < 2^-500 scaled by 2^+150 (es_lo).
 // Retaining the un-divided sums allows exact pre-division mean differences
@@ -567,6 +573,34 @@ mut:
 fn split_26_bits(v f64) (f64, f64) {
 	hi := math.f64_from_bits(math.f64_bits(v) & u64(0xffff_ffff_f800_0000))
 	return hi, v - hi
+}
+
+fn split_3_parts(v f64) (f64, f64, f64) {
+	hi, rem := split_26_bits(v)
+	mid, lo := split_26_bits(rem)
+	return hi, mid, lo
+}
+
+fn next_f64_up(x f64) f64 {
+	if x == 0.0 {
+		return math.f64_from_bits(u64(1))
+	}
+	b := math.f64_bits(x)
+	return if x > 0.0 { math.f64_from_bits(b + 1) } else { math.f64_from_bits(b - 1) }
+}
+
+fn next_f64_down(x f64) f64 {
+	if x == 0.0 {
+		return math.f64_from_bits((u64(1) << 63) | u64(1))
+	}
+	b := math.f64_bits(x)
+	return if x > 0.0 { math.f64_from_bits(b - 1) } else { math.f64_from_bits(b + 1) }
+}
+
+fn two_band_from_f64(v f64) TwoBandExp {
+	mut out := TwoBandExp{}
+	_ = add_scaled_term(mut out.es_hi, mut out.es_lo, v, 0)
+	return out
 }
 
 fn two_band_sum_samples(samples []f64) TwoBandSum {
@@ -594,7 +628,8 @@ fn add_scaled_term(mut es_hi ExactSum, mut es_lo ExactSum, v f64, exp int) bool 
 	if v == 0.0 {
 		return true
 	}
-	if math.abs(v) >= math.ldexp(1.0, exp - 500) {
+	_, ve := math.frexp(v)
+	if (ve - exp) >= -499 {
 		sv := math.ldexp(v, -60 - exp)
 		if !math.is_finite(sv) {
 			return false
@@ -635,14 +670,11 @@ fn finalize_two_band_total(es_hi ExactSum, es_lo ExactSum) (f64, int) {
 	return es_hi.total_with_sticky(l_tot), -60
 }
 
-fn (tb TwoBandSum) scaled_mean() (f64, int) {
-	v, exp := finalize_two_band_total(tb.es_hi, tb.es_lo)
-	return v / f64(tb.n), exp
-}
-
 fn two_band_mean_to_f64_clamped(tb TwoBandSum, min_v f64, max_v f64) !f64 {
-	v, exp := tb.scaled_mean()
-	mut mean_val := if exp != 0 { math.ldexp(v, -exp) } else { v }
+	mut mean_val := two_band_div_scalar_exact_f64(TwoBandExp{
+		es_hi: tb.es_hi
+		es_lo: tb.es_lo
+	}, f64(tb.n))
 	if !math.is_finite(mean_val) {
 		return errors.new_literal(err_overflow, .invalid_input, 'mean overflow')
 	}
@@ -654,63 +686,305 @@ fn two_band_mean_to_f64_clamped(tb TwoBandSum, min_v f64, max_v f64) !f64 {
 	return mean_val
 }
 
-// two_band_mean_diff computes mean(cand) - mean(base) = (n_base * S_cand - n_cand * S_base) / (n_base * n_cand)
-// directly on exact Shewchuk expansions before division, avoiding repeating-quotient cancellation errors.
-fn two_band_mean_diff(base TwoBandSum, cand TwoBandSum) (f64, int) {
+fn two_band_scale_int(tb TwoBandSum, factor f64) TwoBandExp {
+	mut out := TwoBandExp{}
+	for i := 0; i < tb.es_hi.len; i++ {
+		ph, pl := split_26_bits(tb.es_hi.partials[i])
+		out.es_hi.add(ph * factor)
+		out.es_hi.add(pl * factor)
+	}
+	for i := 0; i < tb.es_lo.len; i++ {
+		ph, pl := split_26_bits(tb.es_lo.partials[i])
+		out.es_lo.add(ph * factor)
+		out.es_lo.add(pl * factor)
+	}
+	return out
+}
+
+fn two_band_diff_num(base TwoBandSum, cand TwoBandSum) TwoBandExp {
 	na := f64(base.n)
 	nb := f64(cand.n)
-	mut d_hi := ExactSum{}
-	mut d_lo := ExactSum{}
+	mut out := TwoBandExp{}
 	for i := 0; i < cand.es_hi.len; i++ {
 		ph, pl := split_26_bits(cand.es_hi.partials[i])
-		d_hi.add(ph * na)
-		d_hi.add(pl * na)
+		out.es_hi.add(ph * na)
+		out.es_hi.add(pl * na)
 	}
 	for i := 0; i < cand.es_lo.len; i++ {
 		ph, pl := split_26_bits(cand.es_lo.partials[i])
-		d_lo.add(ph * na)
-		d_lo.add(pl * na)
+		out.es_lo.add(ph * na)
+		out.es_lo.add(pl * na)
 	}
 	for i := 0; i < base.es_hi.len; i++ {
 		ph, pl := split_26_bits(base.es_hi.partials[i])
-		d_hi.add(-(ph * nb))
-		d_hi.add(-(pl * nb))
+		out.es_hi.add(-(ph * nb))
+		out.es_hi.add(-(pl * nb))
 	}
 	for i := 0; i < base.es_lo.len; i++ {
 		ph, pl := split_26_bits(base.es_lo.partials[i])
-		d_lo.add(-(ph * nb))
-		d_lo.add(-(pl * nb))
+		out.es_lo.add(-(ph * nb))
+		out.es_lo.add(-(pl * nb))
 	}
-	v, exp := finalize_two_band_total(d_hi, d_lo)
-	return v / (na * nb), exp
+	return out
 }
 
-fn two_band_mean_add_scaled(tb TwoBandSum, term f64, term_exp int) (f64, int, bool) {
-	if !math.is_finite(term) {
-		return 0.0, 0, false
+fn two_band_exp_add_scaled_prod(base TwoBandExp, a f64, b f64, scale_exp int) (TwoBandExp, bool) {
+	if !math.is_finite(a) || !math.is_finite(b) {
+		return TwoBandExp{}, false
 	}
-	mut es_hi := tb.es_hi
-	mut es_lo := tb.es_lo
+	if a == 0.0 || b == 0.0 {
+		return base, true
+	}
+	mut out := base
+	am, ae := math.frexp(a)
+	bm, be := math.frexp(b)
+	prod_exp := scale_exp - (ae + be)
+	a0, a1, a2 := split_3_parts(am)
+	b0, b1, b2 := split_3_parts(bm)
+	a_parts := [a0, a1, a2]!
+	b_parts := [b0, b1, b2]!
+	for ap in a_parts {
+		if ap == 0.0 {
+			continue
+		}
+		for bp in b_parts {
+			if bp == 0.0 {
+				continue
+			}
+			if !add_scaled_term(mut out.es_hi, mut out.es_lo, ap * bp, prod_exp) {
+				return TwoBandExp{}, false
+			}
+		}
+	}
+	return out, true
+}
+
+fn add_to_3band(mut b0 ExactSum, mut b1 ExactSum, mut b2 ExactSum, val f64, exp_unscaled int, shift int) {
+	if val == 0.0 {
+		return
+	}
+	m, e := math.frexp(val)
+	eff_e := e + exp_unscaled - shift
+	if eff_e >= -750 {
+		b0.add(math.ldexp(m, eff_e))
+	} else if eff_e >= -1550 {
+		b1.add(math.ldexp(m, eff_e + 800))
+	} else {
+		b2.add(math.ldexp(m, eff_e + 1600))
+	}
+}
+
+fn add_prod_3band(mut b0 ExactSum, mut b1 ExactSum, mut b2 ExactSum, a f64, b f64, exp_unscaled int, shift int) {
+	if a == 0.0 || b == 0.0 {
+		return
+	}
+	am, ae := math.frexp(a)
+	bm, be := math.frexp(b)
+	base_e := ae + be + exp_unscaled
+	a0, a1, a2 := split_3_parts(am)
+	b0p, b1p, b2p := split_3_parts(bm)
+	a_parts := [a0, a1, a2]!
+	b_parts := [b0p, b1p, b2p]!
+	for ap in a_parts {
+		if ap == 0.0 {
+			continue
+		}
+		for bp in b_parts {
+			if bp == 0.0 {
+				continue
+			}
+			add_to_3band(mut b0, mut b1, mut b2, ap * bp, base_e, shift)
+		}
+	}
+}
+
+// two_band_sub_prod_shifted evaluates the exact sign of (num - (f1 + f2_m * 2^f2_e) * den)
+// across three normalized Shewchuk bands covering the full IEEE-754 exponent span.
+fn two_band_sub_prod_shifted(num TwoBandExp, den TwoBandExp, f1 f64, f2_m f64, f2_e int) f64 {
+	nv, ne := finalize_two_band_total(num.es_hi, num.es_lo)
+	dv, de := finalize_two_band_total(den.es_hi, den.es_lo)
+	mut has_shift := false
+	mut shift := 0
+	if nv != 0.0 {
+		_, np := math.frexp(nv)
+		shift = np - ne
+		has_shift = true
+	}
+	if dv != 0.0 && f1 != 0.0 {
+		_, dp := math.frexp(dv)
+		_, fp := math.frexp(f1)
+		s := dp - de + fp
+		if !has_shift || s > shift {
+			shift = s
+			has_shift = true
+		}
+	}
+	if dv != 0.0 && f2_m != 0.0 {
+		_, dp := math.frexp(dv)
+		_, fp := math.frexp(f2_m)
+		s := dp - de + fp + f2_e
+		if !has_shift || s > shift {
+			shift = s
+			has_shift = true
+		}
+	}
+	if !has_shift {
+		return 0.0
+	}
+	mut b0 := ExactSum{}
+	mut b1 := ExactSum{}
+	mut b2 := ExactSum{}
+	for i := 0; i < num.es_hi.len; i++ {
+		add_to_3band(mut b0, mut b1, mut b2, num.es_hi.partials[i], 60, shift)
+	}
+	for i := 0; i < num.es_lo.len; i++ {
+		add_to_3band(mut b0, mut b1, mut b2, num.es_lo.partials[i], -150, shift)
+	}
+	if f1 != 0.0 {
+		for i := 0; i < den.es_hi.len; i++ {
+			add_prod_3band(mut b0, mut b1, mut b2, -den.es_hi.partials[i], f1, 60, shift)
+		}
+		for i := 0; i < den.es_lo.len; i++ {
+			add_prod_3band(mut b0, mut b1, mut b2, -den.es_lo.partials[i], f1, -150, shift)
+		}
+	}
+	if f2_m != 0.0 {
+		for i := 0; i < den.es_hi.len; i++ {
+			add_prod_3band(mut b0, mut b1, mut b2, -den.es_hi.partials[i], f2_m, 60 + f2_e, shift)
+		}
+		for i := 0; i < den.es_lo.len; i++ {
+			add_prod_3band(mut b0, mut b1, mut b2, -den.es_lo.partials[i], f2_m, -150 + f2_e,
+				shift)
+		}
+	}
+	fold_lim := math.ldexp(1.0, -600)
+	if b0.len > 0 && math.abs(b0.total()) < fold_lim {
+		for i := 0; i < b0.len; i++ {
+			b1.add(math.ldexp(b0.partials[i], 800))
+		}
+		b0.len = 0
+	}
+	if b1.len > 0 && math.abs(b1.total()) < fold_lim {
+		for i := 0; i < b1.len; i++ {
+			b2.add(math.ldexp(b1.partials[i], 800))
+		}
+		b1.len = 0
+	}
+	if b0.len > 0 {
+		st := if b1.len > 0 { b1.total() } else { b2.total() }
+		return b0.total_with_sticky(st)
+	}
+	if b1.len > 0 {
+		return b1.total_with_sticky(b2.total())
+	}
+	if b2.len > 0 {
+		return b2.total()
+	}
+	return 0.0
+}
+
+fn cmp_quotient_vs_shifted(num TwoBandExp, den TwoBandExp, dv_neg bool, f1 f64, f2_m f64, f2_e int) int {
+	mut r := two_band_sub_prod_shifted(num, den, f1, f2_m, f2_e)
+	if r == 0.0 {
+		return 0
+	}
+	if dv_neg {
+		r = -r
+	}
+	return if r > 0.0 { 1 } else { -1 }
+}
+
+// two_band_div_exact_f64 computes the single-rounded IEEE-754 binary64 quotient (num / den)
+// directly onto the destination normal/subnormal lattice using exact 3-band midpoint tests.
+fn two_band_div_exact_f64(num TwoBandExp, den TwoBandExp) f64 {
+	nv, ne := finalize_two_band_total(num.es_hi, num.es_lo)
+	if nv == 0.0 {
+		return 0.0
+	}
+	dv, de := finalize_two_band_total(den.es_hi, den.es_lo)
+	if dv == 0.0 {
+		return math.copysign(math.inf(1), nv)
+	}
+	dv_neg := dv < 0.0
+	q_neg := (nv < 0.0) != dv_neg
+	signed_zero := if q_neg { math.copysign(0.0, -1.0) } else { 0.0 }
+	_, npe := math.frexp(nv)
+	_, dpe := math.frexp(dv)
+	approx_exp := (npe - ne) - (dpe - de)
+	if approx_exp > 1026 {
+		return if q_neg { math.inf(-1) } else { math.inf(1) }
+	}
+	if approx_exp < -1078 {
+		return signed_zero
+	}
+	mut q := scaled_ratio(nv, ne, dv, de)
+	if !math.is_finite(q) {
+		q = if q_neg { -math.max_f64 } else { math.max_f64 }
+	}
+	sub_bound := math.ldexp(1.0, -1021)
+	for _ in 0 .. 8 {
+		c := cmp_quotient_vs_shifted(num, den, dv_neg, q, 0.0, 0)
+		if c == 0 {
+			return if q == 0.0 { signed_zero } else { q }
+		}
+		if c > 0 {
+			if q == math.max_f64 {
+				cm := cmp_quotient_vs_shifted(num, den, dv_neg, q, 1.0, 970)
+				return if cm >= 0 { math.inf(1) } else { q }
+			}
+			qn := next_f64_up(q)
+			cm := if math.abs(q) <= sub_bound && math.abs(qn) <= sub_bound {
+				cmp_quotient_vs_shifted(num, den, dv_neg, q, 0.5, -1074)
+			} else {
+				cmp_quotient_vs_shifted(num, den, dv_neg, q, 0.5 * (qn - q), 0)
+			}
+			if cm < 0 {
+				return if q == 0.0 { signed_zero } else { q }
+			}
+			if cm == 0 {
+				res := if (math.f64_bits(q) & u64(1)) == 0 { q } else { qn }
+				return if res == 0.0 { signed_zero } else { res }
+			}
+			q = qn
+		} else {
+			if q == -math.max_f64 {
+				cm := cmp_quotient_vs_shifted(num, den, dv_neg, q, -1.0, 970)
+				return if cm <= 0 { math.inf(-1) } else { q }
+			}
+			qp := next_f64_down(q)
+			cm := if math.abs(q) <= sub_bound && math.abs(qp) <= sub_bound {
+				cmp_quotient_vs_shifted(num, den, dv_neg, q, -0.5, -1074)
+			} else {
+				cmp_quotient_vs_shifted(num, den, dv_neg, q, 0.5 * (qp - q), 0)
+			}
+			if cm > 0 {
+				return if q == 0.0 { signed_zero } else { q }
+			}
+			if cm == 0 {
+				res := if (math.f64_bits(q) & u64(1)) == 0 { q } else { qp }
+				return if res == 0.0 { signed_zero } else { res }
+			}
+			q = qp
+		}
+	}
+	return if q == 0.0 { signed_zero } else { q }
+}
+
+fn two_band_div_scalar_exact_f64(num TwoBandExp, div f64) f64 {
+	return two_band_div_exact_f64(num, two_band_from_f64(div))
+}
+
+fn two_band_mean_add_scaled_f64(tb TwoBandSum, term f64, term_exp int) (f64, bool) {
 	nf := f64(tb.n)
-	th, tl := split_26_bits(term)
-	if !add_scaled_term(mut es_hi, mut es_lo, th * nf, term_exp)
-		|| !add_scaled_term(mut es_hi, mut es_lo, tl * nf, term_exp) {
-		return 0.0, 0, false
+	exp_sum, ok := two_band_exp_add_scaled_prod(TwoBandExp{
+		es_hi: tb.es_hi
+		es_lo: tb.es_lo
+	}, term, nf, term_exp)
+	if !ok {
+		return 0.0, false
 	}
-	v, exp := finalize_two_band_total(es_hi, es_lo)
-	res := v / nf
-	return res, exp, math.is_finite(res)
-}
-
-fn scaled_sum2(a f64, a_exp int, b f64, b_exp int) (f64, int, bool) {
-	mut es_hi := ExactSum{}
-	mut es_lo := ExactSum{}
-	if !add_scaled_term(mut es_hi, mut es_lo, a, a_exp)
-		|| !add_scaled_term(mut es_hi, mut es_lo, b, b_exp) {
-		return 0.0, 0, false
-	}
-	v, exp := finalize_two_band_total(es_hi, es_lo)
-	return v, exp, math.is_finite(v)
+	res := two_band_div_scalar_exact_f64(exp_sum, nf)
+	return res, math.is_finite(res)
 }
 
 fn scaled_ratio(num f64, num_exp int, den f64, den_exp int) f64 {
